@@ -131,6 +131,14 @@ vpiHandle vpi_handle_by_multi_index(vpiHandle obj, PLI_INT32 num_index, PLI_INT3
 
 /* ===== UVM DPI stubs ===== */
 
+/* When compiled into _svuvm.pyd on Windows, the ten functions guarded by
+ * SVUVM_DPI_STUB_VPI_ONLY are already provided by uvm11_compat.c /
+ * uvm_dpi_svcmd.c.  MSVC has no weak symbols, so a second strong definition
+ * in the same DLL gives LNK2005 / LNK1169.  The standalone dpi_stub.dll is
+ * built without this define and keeps the complete stub set.
+ * uvm_hdl_* and svuvm_report_dpi below stay outside the guards: no other
+ * translation unit inside the pyd provides them. */
+#ifndef SVUVM_DPI_STUB_VPI_ONLY
 int int_str_max(int val) { (void)val; return 0; }
 
 void m_uvm_report_dpi(int severity, char *id, char *message,
@@ -138,6 +146,7 @@ void m_uvm_report_dpi(int severity, char *id, char *message,
     (void)severity; (void)id; (void)message;
     (void)verbosity; (void)filename; (void)line;
 }
+#endif /* !SVUVM_DPI_STUB_VPI_ONLY */
 
 int uvm_hdl_check_path(char *path) { (void)path; return 0; }
 int uvm_hdl_read(char *path, p_vpi_vecval value) { (void)path; (void)value; return 0; }
@@ -146,6 +155,7 @@ int uvm_hdl_force(char *path, p_vpi_vecval value) { (void)path; (void)value; ret
 int uvm_hdl_release_and_read(char *path, p_vpi_vecval value) { (void)path; (void)value; return 0; }
 int uvm_hdl_release(char *path) { (void)path; return 0; }
 
+#ifndef SVUVM_DPI_STUB_VPI_ONLY
 void push_data(int lvl, char *entry, int cmd) { (void)lvl; (void)entry; (void)cmd; }
 void walk_level(int lvl, int argc, char **argv, int cmd) {
     (void)lvl; (void)argc; (void)argv; (void)cmd;
@@ -154,6 +164,7 @@ void walk_level(int lvl, int argc, char **argv, int cmd) {
 const char *uvm_dpi_get_next_arg_c(int init) { (void)init; return (const char *)0; }
 char *uvm_dpi_get_tool_name_c(void) { return (char *)"stub-simulator"; }
 char *uvm_dpi_get_tool_version_c(void) { return (char *)"0.0"; }
+#endif /* !SVUVM_DPI_STUB_VPI_ONLY */
 
 /* SV-side export stub for the UVM 1.x report bridge.  In a real simulation
  * python_bridge_pkg.sv provides the definition; this no-op exists only so the
@@ -166,6 +177,7 @@ void svuvm_report_dpi(int severity, const char *id, const char *message,
 }
 
 /* ===== Regex stubs (for Windows compatibility) ===== */
+#ifndef SVUVM_DPI_STUB_VPI_ONLY
 regex_t* uvm_dpi_regcomp(char* pattern) {
     (void)pattern;
     // On Windows and in stub mode, regex is not supported
@@ -179,6 +191,7 @@ int uvm_dpi_regexec(regex_t* re, char* str) {
 void uvm_dpi_regfree(regex_t* re) {
     (void)re;
 }
+#endif /* !SVUVM_DPI_STUB_VPI_ONLY */
 
 /* ===== DPI Export stubs (from SystemVerilog to C++) ===== */
 /* 此段由 scripts/generate_dpi_stub.py 自动生成，请勿手工修改。
