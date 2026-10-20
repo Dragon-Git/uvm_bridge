@@ -72,6 +72,73 @@
 #define _GNU_SOURCE /* dl_iterate_phdr, RTLD_NOLOAD */
 #endif
 
+#ifdef _WIN32
+#include <windows.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Same dlfcn shim pattern as svuvm.cpp: GetProcAddress cannot do POSIX
+ * global-scope search, so RTLD_DEFAULT is NULL and layer 1 finds nothing.
+ * Host-probe semantics stay unchanged; this only unblocks MSVC compilation. */
+#ifndef RTLD_DEFAULT
+#define RTLD_DEFAULT NULL
+#endif
+#define RTLD_NOW 2
+static void *dlopen(const char *filename, int flags) {
+  (void)flags;
+  if (filename == NULL) {
+    return (void *)GetModuleHandle(NULL);
+  }
+  return (void *)LoadLibraryA(filename);
+}
+static void *dlsym(void *handle, const char *symbol) {
+  return (void *)GetProcAddress((HMODULE)handle, symbol);
+}
+static int dlclose(void *handle) {
+  return FreeLibrary((HMODULE)handle) ? 0 : -1;
+}
+typedef struct {
+  void *dli_fbase;
+} Dl_info;
+static int dladdr(const void *addr, Dl_info *info) {
+  HMODULE module = NULL;
+  if (addr == NULL || info == NULL) {
+    return 0;
+  }
+  if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          (LPCSTR)(uintptr_t)addr, &module)) {
+    return 0;
+  }
+  info->dli_fbase = (void *)module;
+  return 1;
+}
+
+/* Follow the Windows regex policy already documented in inc/uvm_dpi.h:
+ * the POSIX regex type is disabled, so every compiled handle matches nothing. */
+typedef struct {
+  int _dummy;
+} regex_t;
+#define REG_EXTENDED 0
+#define REG_NOSUB 0
+#define REG_NOMATCH 1
+static int regcomp(regex_t *regex, const char *pattern, int cflags) {
+  (void)regex;
+  (void)pattern;
+  (void)cflags;
+  return 0;
+}
+static int regexec(const regex_t *regex, const char *string, size_t nmatch,
+                   void *pmatch, int eflags) {
+  (void)regex;
+  (void)string;
+  (void)nmatch;
+  (void)pmatch;
+  (void)eflags;
+  return REG_NOMATCH;
+}
+static void regfree(regex_t *regex) { (void)regex; }
+#else
 #include <dlfcn.h>
 #if defined(__linux__)
 #include <link.h> /* dl_iterate_phdr, struct dl_phdr_info */
@@ -80,6 +147,7 @@
 #include <stdint.h>      /* uint32_t */
 #endif
 #include <regex.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,7 +160,12 @@ extern "C" {
  * Default visibility: nanobind builds the C++ TUs with hidden visibility, and a
  * hidden symbol would neither satisfy the DUT's undefined reference nor be
  * reachable from the DUT's dlsym() lookup. */
+#ifdef _WIN32
+/* Windows has no weak symbols or visibility; svuvm.def controls DLL export. */
+#define SVUVM_DPI_EXPORT
+#else
 #define SVUVM_DPI_EXPORT __attribute__((weak, visibility("default")))
+#endif
 
 /* Recursion guard for nested `-f` files (`-f a.f` where a.f says `-f a.f`). */
 #define SVUVM_F_MAX_DEPTH 32

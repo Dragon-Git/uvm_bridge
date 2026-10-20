@@ -2,9 +2,7 @@
 #include "simulator_capabilities.h"
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <iostream>
-#include <libgen.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
@@ -14,7 +12,18 @@
 #include <stdexcept>
 #include <tuple>
 
-namespace nb = nanobind;
+// Platform-specific dynamic loading headers
+// We must include <windows.h> on Windows before any code that uses HMODULE/MAX_PATH
+#ifdef _WIN32
+  #include <windows.h>
+  #define RTLD_DEFAULT NULL
+  static void* dlsym(void* handle, const char* symbol) {
+    return (void*)GetProcAddress((HMODULE)handle, symbol);
+  }
+#else
+  #include <dlfcn.h>
+  #include <libgen.h>
+#endif
 
 // Own a heap array allocated for an s_vpi_arrayvalue union member with a
 // nanobind capsule, so it is freed when the Python wrapper dies (or when a
@@ -28,6 +37,8 @@ static nb::capsule make_array_owner(T *p) {
 }
 
 // DPI 导出函数声明（供 SystemVerilog 调用）
+
+namespace nb = nanobind;
 
 #ifndef NO_VPI
 #include "vpi_user_wrap.h"
@@ -1773,6 +1784,13 @@ NB_MODULE(_svuvm, m) {
       "Get time precision for scope");
 }
 
+// Platform-specific export macros
+#ifdef _WIN32
+  #define SVUVM_EXPORT __declspec(dllexport)
+#else
+  #define SVUVM_EXPORT __attribute__((visibility("default")))
+#endif
+
 extern "C" {
 
 // Both Python entry points return int on the C side. For py_task this is
@@ -1781,7 +1799,7 @@ extern "C" {
 // value; we choose int so the two entry points share one ABI and the SV
 // declaration can state it explicitly. Neither entry point is ever disabled,
 // so the status is always 0 (normal completion).
-__attribute__((visibility("default"))) int
+SVUVM_EXPORT int
 py_func(const char *mod_name, const char *func_name, const char *mod_paths) {
 
   if (!Py_IsInitialized()) {
@@ -1851,7 +1869,28 @@ py_func(const char *mod_name, const char *func_name, const char *mod_paths) {
   std::string ext_suffix =
       nb::cast<std::string>(sysconfig.attr("get_config_var")("EXT_SUFFIX"));
 
-#ifdef __linux__
+#ifdef _WIN32
+  // Windows: use GetModuleFileName to find the DLL path
+  char dll_path[MAX_PATH];
+  HMODULE hModule = NULL;
+  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)&py_func, &hModule)) {
+    if (GetModuleFileNameA(hModule, dll_path, MAX_PATH)) {
+      std::string dll_path_str(dll_path);
+      size_t last_slash = dll_path_str.find_last_of("\\/");
+      if (last_slash != std::string::npos) {
+        std::string dir_path = dll_path_str.substr(0, last_slash);
+        path.attr("append")(dir_path);
+      }
+    }
+  }
+  // Add virtual environment site-packages path if available
+  if (getenv("VIRTUAL_ENV")) {
+    auto version_info = sysconfig.attr("get_config_var")("VERSION");
+    std::string site_packages_path =
+        std::string(getenv("VIRTUAL_ENV")) + "\\Lib\\site-packages";
+    path.attr("append")(site_packages_path);
+  }
+#elif defined(__linux__)
   char *dir_path;
   FILE *maps = fopen("/proc/self/maps", "r");
   if (!maps) {
@@ -1886,12 +1925,6 @@ py_func(const char *mod_name, const char *func_name, const char *mod_paths) {
               << std::endl;
   }
 #elif defined(__APPLE__)
-  //   char *dir_path;
-  //   Dl_info dl_info;
-  //   if (dladdr((void *)py_func, &dl_info)) {
-  //     dir_path = dirname(dirname(const_cast<char *>(dl_info.dli_fname)));
-  //     path.attr("append")(dir_path);
-  //   }
   // Add the virtual environment site package path
   if (getenv("VIRTUAL_ENV")) {
     auto version_info = sysconfig.attr("get_config_var")("VERSION");
@@ -1942,7 +1975,7 @@ py_func(const char *mod_name, const char *func_name, const char *mod_paths) {
 // With --timing this import task runs on a worker thread, so Python reached
 // from here may call suspendable exports. It forwards py_func's status; the
 // bridge never disables either entry point, so that is always 0.
-__attribute__((visibility("default"))) int
+SVUVM_EXPORT int
 py_task(const char *mod_name, const char *func_name, const char *mod_paths) {
   return py_func(mod_name, func_name, mod_paths);
 }

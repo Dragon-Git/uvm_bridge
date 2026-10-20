@@ -4,7 +4,20 @@
 
 #include "simulator_capabilities.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#ifndef RTLD_DEFAULT
+#define RTLD_DEFAULT NULL
+#endif
+static void *dlsym(void *handle, const char *symbol) {
+  return (void *)GetProcAddress((HMODULE)handle, symbol);
+}
+#ifndef dlerror
+#define dlerror() ((const char *)NULL)
+#endif
+#else
 #include <dlfcn.h>
+#endif
 
 namespace {
 
