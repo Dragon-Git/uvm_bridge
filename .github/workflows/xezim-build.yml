@@ -20,10 +20,12 @@ jobs:
     - name: Resolve the xezim revision
       id: rev
       run: |
-        sha=$(git ls-remote https://github.com/aionhw/xezim.git refs/heads/main | cut -f1)
+        # Pinned to the last revision verified to pass all supported UVM
+        # versions; upstream main regressed UVM 1.x.
+        sha=8c578f4b09401e8d777af0f9372836599f7b3843
         test -n "$sha" || { echo "could not resolve xezim main"; exit 1; }
         echo "sha=$sha" >> "$GITHUB_OUTPUT"
-        echo "xezim main is $sha"
+        echo "xezim pinned to $sha"
 
     - name: Restore the xezim build
       id: cache
@@ -67,8 +69,9 @@ jobs:
         llvm-ar --version
         llvm-ranlib --version
 
-    # Built from main rather than from a release: main is newer than 0.11.7.
-    - name: Build xezim from main
+    # Pinned to the last revision verified against every supported UVM version:
+    # upstream main regressed UVM 1.x (m_rh null deref).
+    - name: Build xezim from pinned revision
       if: steps.cache.outputs.cache-hit != 'true'
       env:
         # cargo's libgit2 does not use the runner's git credential helper;
@@ -78,7 +81,8 @@ jobs:
         rustup set profile minimal
         rustup toolchain install stable
         rustup default stable
-        git clone --depth 1 https://github.com/aionhw/xezim.git "$RUNNER_TEMP/xezim-src"
+        git clone https://github.com/aionhw/xezim.git "$RUNNER_TEMP/xezim-src"
+        git -C "$RUNNER_TEMP/xezim-src" checkout ${{ steps.rev.outputs.sha }}
         ( cd "$RUNNER_TEMP/xezim-src" && cargo build --release )
         mkdir -p "$RUNNER_TEMP/xezim-prefix/bin"
         cp "$RUNNER_TEMP/xezim-src/target/release/xezim" "$RUNNER_TEMP/xezim-prefix/bin/"
