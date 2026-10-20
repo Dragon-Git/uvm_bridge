@@ -3,7 +3,7 @@
 import ctypes
 
 from svuvm import _svuvm as svuvm
-from bt_common import (_SKIPPED, _product, check, fail, skip, try_api,
+from bt_common import (_SKIPPED, _is_verilator, check, fail, skip, try_api,
                        try_api_ex)
 
 
@@ -375,7 +375,7 @@ def test_vpi_get_value_formats():
     realv = v.VpiValue(v.vpiRealVal)
     got = try_api("vpi_get_value(vpiRealVal)", lambda: v.vpi_get_value(obj, realv),
                   verilator_unsafe=True)
-    if got is not None or "verilator" not in _product().lower():
+    if got is not None or not _is_verilator():
         check(realv.real == 255.0, "vpi_get_value(vpiRealVal)", f"got {realv.real!r}")
 
     svuvm.uvm_hdl_deposit("top.dpi_vec_test", svuvm.VpiVecVal(0xBABABABA, 0x0))
@@ -908,7 +908,7 @@ def test_vpi_value_array_control():
     # vpiOneValue; Verilator's verilated_vpi.cpp rejects both (vpiUserAllocFlag
     # and vpiOneValue take the VL_VPI_ERROR_ abort path) and instead writes
     # into the buffer the VpiArrayValue constructor allocated, using flags=0.
-    is_verilator = "verilator" in _product().lower()
+    is_verilator = _is_verilator()
     get_flags = 0 if is_verilator else v.vpiUserAllocFlag
     put_flags = 0 if is_verilator else v.vpiOneValue
 

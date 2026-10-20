@@ -12,14 +12,23 @@
 #include <stdexcept>
 #include <tuple>
 
-// Platform-specific dynamic loading headers
-// We must include <windows.h> on Windows before any code that uses HMODULE/MAX_PATH
+// Platform-specific dynamic loading headers.
+// The dlsym/dlerror shim and RTLD_DEFAULT used below are defined once in
+// vpi_user_wrap.h (included a few lines further down).  That shim resolves
+// GetProcAddress against the host EXE instead of the illegal NULL handle, and
+// is shared by every dlsym() call in this TU.  Keep <windows.h> here so code
+// using HMODULE/MAX_PATH is valid even if VPI support is compiled out.
 #ifdef _WIN32
   #include <windows.h>
-  #define RTLD_DEFAULT NULL
-  static void* dlsym(void* handle, const char* symbol) {
-    return (void*)GetProcAddress((HMODULE)handle, symbol);
-  }
+  #ifdef NO_VPI
+    // vpi_user_wrap.h (which owns the shared shim) is not included in a
+    // NO_VPI build; keep a local equivalent so the TCL probes below still
+    // compile.  Same corrected host-exe handle as the header's shim.
+    #define RTLD_DEFAULT ((void *)GetModuleHandle(NULL))
+    static void *dlsym(void *handle, const char *symbol) {
+      return (void *)GetProcAddress((HMODULE)handle, symbol);
+    }
+  #endif
 #else
   #include <dlfcn.h>
   #include <libgen.h>
@@ -43,6 +52,17 @@ namespace nb = nanobind;
 #ifndef NO_VPI
 #include "vpi_user_wrap.h"
 
+// Resolve the host's vpi_get_vlog_info exactly once on first use.  POSIX keeps
+// the original static binding; Windows prefers the symbol exported by the
+// in-process Vtop.exe and falls back to the pyd's own stub when absent.
+static PLI_INT32 svuvm_get_vlog_info(p_vpi_vlog_info info) {
+  using get_vlog_info_fn = PLI_INT32 (*)(p_vpi_vlog_info);
+  static get_vlog_info_fn real =
+      svuvm_vpi_resolve<get_vlog_info_fn>("vpi_get_vlog_info",
+                                          &vpi_get_vlog_info);
+  return real(info);
+}
+
 // IEEE 1800-2023 Table 38-3: these formats store a NUL-terminated char* in
 // s_vpi_value.value.str. Used both to guard the .str getter and to clear a
 // stale non-pointer arm when `format` is switched to a string format.
@@ -62,7 +82,7 @@ inline Simulator detect() {
   // 首先尝试通过 VPI 获取仿真器信息
 #ifndef NO_VPI
   s_vpi_vlog_info info;
-  if (vpi_get_vlog_info(&info)) {
+  if (svuvm_get_vlog_info(&info)) {
     std::string product = info.product ? info.product : "";
     std::string version = info.version ? info.version : "";
 
@@ -919,7 +939,7 @@ NB_MODULE(_svuvm, m) {
   nb::class_<s_vpi_vlog_info>(vpi, "VpiVlogInfo")
       .def(nb::new_([]() -> s_vpi_vlog_info * {
         s_vpi_vlog_info *info = new s_vpi_vlog_info();
-        vpi_get_vlog_info(info);
+        svuvm_get_vlog_info(info);
         return info;
       }))
       .def_prop_ro("argc", [](s_vpi_vlog_info &o) { return o.argc; })

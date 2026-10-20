@@ -20,12 +20,12 @@ jobs:
     - name: Resolve the xezim revision
       id: rev
       run: |
-        # Pinned to the last revision verified to pass all supported UVM
-        # versions; upstream main regressed UVM 1.x.
-        sha=8c578f4b09401e8d777af0f9372836599f7b3843
+        # Build from upstream main, resolving its HEAD to a concrete SHA so
+        # the cache key and the checkout name exactly the same revision.
+        sha=$(git ls-remote https://github.com/aionhw/xezim.git refs/heads/main | awk '{print $1}')
         test -n "$sha" || { echo "could not resolve xezim main"; exit 1; }
         echo "sha=$sha" >> "$GITHUB_OUTPUT"
-        echo "xezim pinned to $sha"
+        echo "xezim main resolved to $sha"
 
     - name: Restore the xezim build
       id: cache
@@ -69,9 +69,9 @@ jobs:
         llvm-ar --version
         llvm-ranlib --version
 
-    # Pinned to the last revision verified against every supported UVM version:
-    # upstream main regressed UVM 1.x (m_rh null deref).
-    - name: Build xezim from pinned revision
+    # Build the main HEAD resolved above; checking out that exact SHA keeps
+    # the artifact identical to the cache key even if main moves mid-run.
+    - name: Build xezim from resolved main revision
       if: steps.cache.outputs.cache-hit != 'true'
       env:
         # cargo's libgit2 does not use the runner's git credential helper;

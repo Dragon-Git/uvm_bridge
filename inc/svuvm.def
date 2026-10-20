@@ -9,9 +9,11 @@
 ; The dpi_stub.c stubs that satisfy VPI references (e.g. vpi_register_cb,
 ; vpi_get, etc.) are compiled directly into _svuvm.pyd and are NOT
 ; exported here, because they are private implementation details.
-; At runtime, when the simulator loads _svuvm.pyd, the simulator's
-; own VPI symbols override these stubs (Windows DLL symbol resolution
-; prefers the loading module's symbols over the loaded module's stubs).
+; PE/COFF has no "loader prefers the executable's symbols" rule, so the
+; bindings in vpi_user_wrap.h resolve the real VPI functions at runtime
+; from the host EXE's export table and fall back to these stubs when the
+; host exports nothing.  Vtop.exe is given those exports via generated
+; /EXPORT: flags in test/base_test/CMakeLists.txt.
 
 LIBRARY _svuvm
 EXPORTS
@@ -144,3 +146,11 @@ EXPORTS
     uvm_dpi_regcomp
     uvm_dpi_regexec
     uvm_dpi_regfree
+
+    ; ===== Python bridge DPI imports (called by SystemVerilog) =====
+    ; python_bridge_pkg.sv declares these as DPI-C imports, so the
+    ; Verilator-generated import wrappers reference the plain C symbols.
+    ; _svuvm.pyd exports them via SVUVM_EXPORT (__declspec(dllexport) on
+    ; Windows), but the import library must list them here for link.exe.
+    py_func
+    py_task

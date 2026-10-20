@@ -21,18 +21,47 @@
 #include <nanobind/stl/vector.h>
 #include "bridge_error.h"
 
-// Cross-platform dynamic loading
+// Cross-platform dynamic loading.
+//
+// Windows: GetProcAddress((HMODULE)NULL, ...) is illegal -- it never searches
+// the loaded modules and always returns NULL.  RTLD_DEFAULT must therefore be
+// the *host executable's* module handle, which is the closest analogue of the
+// POSIX "global scope" for a PE image (the host EXE is the module whose export
+// table carries Verilator's real VPI implementation).  We intentionally do not
+// fall back to python.exe here: an in-process Vtop.exe is the only host that
+// exports vpi_*, and the resolver below keeps a static fallback for the case
+// where the extension is imported by a plain interpreter.
+//
+// dlerror() must follow POSIX semantics: NULL means "no error since the last
+// clear", non-NULL means the last lookup failed.  A real per-thread message is
+// kept so a missing symbol is observable and cannot be mistaken for success.
 #ifdef _WIN32
   #include <windows.h>
   #ifndef RTLD_DEFAULT
-    #define RTLD_DEFAULT NULL
+    #define RTLD_DEFAULT ((void *)GetModuleHandle(NULL))
   #endif
-  // Windows does not have dlerror. Provide a stub that always returns NULL.
-  // This is only safe because we treat dlerror()==NULL as "no error" in
-  // vpi_func_optional; since dlsym's GetProcAddress on Windows does not
-  // set per-thread error state, treating any non-NULL return as success
-  // is correct.
-  #define dlerror() ((const char*)NULL)
+  inline const char *&svuvm_dl_error_state() {
+    static thread_local const char *state = nullptr;
+    return state;
+  }
+  inline void *svuvm_dlsym(void *handle, const char *symbol) {
+    FARPROC proc = GetProcAddress((HMODULE)handle, symbol);
+    if (proc == nullptr) {
+      static thread_local std::string message;
+      message = std::string("symbol not found: ") + symbol;
+      svuvm_dl_error_state() = message.c_str();
+      return nullptr;
+    }
+    svuvm_dl_error_state() = nullptr;
+    return (void *)proc;
+  }
+  inline const char *svuvm_dlerror() {
+    const char *state = svuvm_dl_error_state();
+    svuvm_dl_error_state() = nullptr;  // POSIX dlerror() clears after reading.
+    return state;
+  }
+  #define dlsym(handle, symbol) svuvm_dlsym((handle), (symbol))
+  #define dlerror() svuvm_dlerror()
 #else
   #include <dlfcn.h>
 #endif
@@ -171,6 +200,31 @@ auto vpi_func_optional(const char *name, Func fallback_func) {
       });
 }
 
+// 解析一个 VPI 入口点的真实实现。
+//
+// POSIX: 原样返回 native_or_stub —— 与修改前的静态绑定逐字节一致，零行为变化。
+// Windows: _svuvm.pyd 把 VPI 调用在链接期绑进了自己内部的 no-op stub（PE 没有
+// ELF 那种全局符号介入，MSVC 也没有弱符号），因此运行时必须向宿主 EXE 的导出表
+// 查询真实实现。查不到时（例如被普通 python.exe 直接 import）回退到 stub，保证
+// 模块仍可加载、不崩溃。
+//
+// 该函数本身不持有任何全局可变状态；调用点用 function-local static 缓存结果
+// （C++11 起多线程安全），既做到至多解析一次，又不会与 capabilities() 的懒
+// 初始化互相依赖而形成循环。
+template <typename Fn>
+Fn svuvm_vpi_resolve(const char *name, Fn native_or_stub) {
+#ifdef _WIN32
+  dlerror();
+  void *sym = dlsym(RTLD_DEFAULT, name);
+  if (sym != nullptr && dlerror() == nullptr) {
+    return reinterpret_cast<Fn>(sym);
+  }
+#else
+  (void)name;  // POSIX 静态绑定，名字不参与解析。
+#endif
+  return native_or_stub;
+}
+
 // ---------------------------------------------------------------------------
 // Dedicated optional-binding factory for the two IEEE 1800 *byte buffer*
 // routines (38.9 vpi_get_data / 38.33 vpi_put_data):
@@ -303,8 +357,14 @@ void vpi_put_delays_wrap(nb::object object, p_vpi_delay delay_p) {
 }
 
 void vpi_get_value_wrap(nb::object object, p_vpi_value value_p) {
+  // Windows: resolve the host VPI implementation once on first call; POSIX
+  // returns &vpi_get_value unchanged.  The stub fallback keeps plain-python
+  // imports (no Vtop.exe host) safe.
+  using get_value_fn = void (*)(vpiHandle, p_vpi_value);
+  static get_value_fn real_get_value =
+      svuvm_vpi_resolve<get_value_fn>("vpi_get_value", &vpi_get_value);
   vpiHandle handle = convert(object);
-  vpi_get_value(handle, value_p);
+  real_get_value(handle, value_p);
 }
 
 nb::object vpi_put_value_wrap(nb::object object, p_vpi_value value_p,
@@ -558,7 +618,14 @@ int vpi_mcd_printf_wrap(unsigned int mcd, const std::string &format) {
 }
 
 int vpi_printf_wrap(const std::string &format) {
-  int result = vpi_printf((char *)"%s", format.c_str());
+  // Windows: vpi_printf is a no-op stub inside the pyd unless we bind the
+  // real implementation exported by Vtop.exe.  All [PASS]/[SKIP]/[FAIL]
+  // markers in base_test go through this call, so resolving it is what makes
+  // the Windows run observable at all.  POSIX keeps the static binding.
+  using printf_fn = PLI_INT32 (*)(PLI_BYTE8 *, ...);
+  static printf_fn real_printf =
+      svuvm_vpi_resolve<printf_fn>("vpi_printf", &vpi_printf);
+  int result = real_printf((PLI_BYTE8 *)"%s", format.c_str());
   return result;
 }
 

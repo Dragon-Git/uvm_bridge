@@ -80,15 +80,76 @@ set(SV_SOURCES
 )
 
 if(WIN32)
-    set(DEF_FILE ${PROJECT_ROOT}/inc/svuvm.def)
+    # MSVC has no POSIX <regex.h>.  uvm-verilator's uvm_dpi.h includes
+    # <regex.h>, which now resolves to inc/regex.h (already on the -CFLAGS
+    # include path); compile the std::regex-backed implementation for it.
+    list(APPEND SV_SOURCES ${PROJECT_ROOT}/src/regex_msvc.cc)
+    # MSVC CRT has no POSIX dirname(), and VL_ATTR_WEAK expands to nothing
+    # under MSVC so Vtop__main.o's vlog_startup_routines is a strong
+    # undefined reference.  Provide both C-linkage shims.
+    list(APPEND SV_SOURCES ${PROJECT_ROOT}/src/verilator_msvc.cc)
+    # std::regex needs C++ exceptions enabled on MSVC.
+    list(APPEND CXX_CFLAGS -CFLAGS "-EHsc")
+    # Verilator master's generated model uses C++20 coroutines.
+    list(APPEND CXX_CFLAGS -CFLAGS "-std:c++20")
+
+    # The wheel installs _svuvm<EXT_SUFFIX> (e.g. _svuvm.cp310-win_amd64.pyd),
+    # but inc/svuvm.def declares LIBRARY _svuvm because that same file also
+    # builds the pyd. Using it verbatim for an import library bakes
+    # "_svuvm.dll" into every import descriptor -- a file that never exists,
+    # so Vtop.exe cannot start and /DELAYLOAD:_svuvm.pyd is dropped (LNK4199).
+    # Generate a build-tree def from the running interpreter's EXT_SUFFIX so
+    # the import library and /DELAYLOAD: both name the real pyd, unchanged
+    # across CPython 3.9-3.14.
+    set(SVUVM_SOURCE_DEF ${PROJECT_ROOT}/inc/svuvm.def)
+    set(SVUVM_DEF_GENERATOR ${PROJECT_ROOT}/script/gen_svuvm_import_def.py)
+    set(SVUVM_IMPORT_DEF ${BUILD_DIR}/svuvm_import.def)
+    execute_process(
+        COMMAND ${Python_EXECUTABLE} ${SVUVM_DEF_GENERATOR}
+                ${SVUVM_SOURCE_DEF} ${SVUVM_IMPORT_DEF}
+        OUTPUT_VARIABLE SVUVM_DLL_NAME
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE SVUVM_DEF_RESULT
+    )
+    if(NOT SVUVM_DEF_RESULT EQUAL 0 OR NOT SVUVM_DLL_NAME)
+        message(FATAL_ERROR "Failed to generate the svuvm import def: ${SVUVM_DEF_RESULT}")
+    endif()
+    message(STATUS "svuvm import DLL: ${SVUVM_DLL_NAME}")
+
     set(SVUVM_LIB ${BUILD_DIR}/_svuvm.lib)
     add_custom_command(
         OUTPUT ${SVUVM_LIB}
-        COMMAND lib.exe /def:${DEF_FILE} /out:${SVUVM_LIB} /machine:x64
-        DEPENDS ${DEF_FILE}
-        COMMENT "Generating _svuvm.lib from svuvm.def"
+        COMMAND ${Python_EXECUTABLE} ${SVUVM_DEF_GENERATOR}
+                ${SVUVM_SOURCE_DEF} ${SVUVM_IMPORT_DEF}
+        COMMAND lib.exe /def:${SVUVM_IMPORT_DEF} /out:${SVUVM_LIB} /machine:x64
+        DEPENDS ${SVUVM_SOURCE_DEF} ${SVUVM_DEF_GENERATOR}
+        COMMENT "Generating _svuvm.lib for ${SVUVM_DLL_NAME}"
+        VERBATIM
     )
     set(SVUVM_LIB_DEPENDS ${SVUVM_LIB})
+
+    # Vtop.exe must export the real VPI implementations so that the runtime
+    # resolver in vpi_user_wrap.h can find them via GetProcAddress on the host
+    # module. Derive the list from Verilator's own source intersected with the
+    # stubs the pyd actually binds: /EXPORT: of an undefined symbol is LNK2001,
+    # and a symbol absent from verilated_vpi.cpp is left to the stub fallback.
+    set(VPI_SOURCE "$ENV{VERILATOR_ROOT}/include/verilated_vpi.cpp")
+    if(NOT EXISTS "${VPI_SOURCE}")
+        message(FATAL_ERROR "Verilator VPI source not found: ${VPI_SOURCE}")
+    endif()
+    set(VPI_EXPORTS_FILE ${BUILD_DIR}/vpi_exports.txt)
+    execute_process(
+        COMMAND ${Python_EXECUTABLE} ${PROJECT_ROOT}/script/gen_vpi_exports.py
+                ${VPI_SOURCE} ${PROJECT_ROOT}/inc/dpi_stub.c
+                --output ${VPI_EXPORTS_FILE}
+        RESULT_VARIABLE VPI_EXPORTS_RESULT
+    )
+    if(NOT VPI_EXPORTS_RESULT EQUAL 0)
+        message(FATAL_ERROR "Failed to derive VPI exports: ${VPI_EXPORTS_RESULT}")
+    endif()
+    file(STRINGS ${VPI_EXPORTS_FILE} VPI_EXPORT_FLAGS)
+    message(STATUS "VPI exports for Vtop.exe: ${VPI_EXPORT_FLAGS}")
+
     get_filename_component(PYTHON_LIB_DIR ${Python_EXECUTABLE} DIRECTORY)
     set(PYTHON_LIB_DIR ${PYTHON_LIB_DIR}/libs)
     set(PYTHON_LIB ${PYTHON_LIB_DIR}/python${Python_VERSION_MAJOR}${Python_VERSION_MINOR}.lib)
@@ -96,9 +157,12 @@ if(WIN32)
         -LDFLAGS ${SVUVM_LIB}
         -LDFLAGS ${PYTHON_LIB}
         -LDFLAGS "/LIBPATH:${PYTHON_LIB_DIR}"
-        -LDFLAGS "/DELAYLOAD:_svuvm.pyd"
+        -LDFLAGS "/DELAYLOAD:${SVUVM_DLL_NAME}"
         -LDFLAGS "delayimp.lib"
     )
+    foreach(VPI_FLAG IN LISTS VPI_EXPORT_FLAGS)
+        list(APPEND LDFLAGS -LDFLAGS ${VPI_FLAG})
+    endforeach()
     set(VTOP_EXE ${BUILD_DIR}/Vtop.exe)
 else()
     set(SVUVM_LIB_DEPENDS "")
@@ -107,18 +171,57 @@ else()
     set(VTOP_EXE ${BUILD_DIR}/Vtop)
 endif()
 
+# Git-Bash make treats backslashes in VERILATOR_ROOT as escapes and eats
+# them when verilated.mk builds paths such as $(VERILATOR_ROOT)/include/verilated.cpp.
+# Normalize to forward slashes for the command that reaches make.
+string(REPLACE "\\" "/" VERILATOR_ROOT_FOR_MAKE "$ENV{VERILATOR_ROOT}")
+
+# Verilator's generated verilated.mk hardcodes GNU ar/ld syntax (-rc/-s/-o)
+# which MSVC's lib.exe/link.exe reject. Route AR/LINK through shim scripts
+# that translate those flags. Its compile rules use GNU-only options that
+# cl.exe cannot honor: -o is deprecated (it emits <basename>.obj, not the .o
+# make expects), -include/-MMD are rejected, and -x c++-header PCH generation
+# is a no-op. CXX goes through a shim that maps -o to native /Fo<obj>, drops
+# the GCC-only flags, and skips PCH creation.
+# The leading -r disables GNU make's built-in implicit rules: with our
+# overridden LINK they produce ghost Vtop.o and python.obj inputs plus a
+# second, empty wrapper invocation. All Verilator rules are explicit, so -r
+# does not affect them. GNU make also exports these MAKEFLAGS variables into
+# the recipe environment: MSVC link.exe reads LINK/_LINK_ as prepended
+# command-line options, so it would treat the wrapper's "python" token as a
+# python.obj input (LNK1181). msvc-link.py therefore clears LINK/_LINK_ from
+# the child environment before invoking link.exe. MSVC's link.exe never scans
+# a static library for the entry point (LNK1561), so msvc-link.py injects
+# /WHOLEARCHIVE: into .a archives to force Vtop__main.o in; .lib files stay
+# untouched. Build env assignments as a
+# list so MAKEFLAGS is injected only on Windows, leaving other platforms alone.
+set(BUILD_ENV "VERILATOR_ROOT=${VERILATOR_ROOT_FOR_MAKE}")
+if(WIN32)
+    string(REPLACE "\\" "/" SCRIPTS_DIR_FOR_MAKE "${PROJECT_ROOT}/script")
+    list(APPEND BUILD_ENV
+        "MAKEFLAGS=-r CXX=python\\ ${SCRIPTS_DIR_FOR_MAKE}/msvc-cxx.py LINK=python\\ ${SCRIPTS_DIR_FOR_MAKE}/msvc-link.py AR=python\\ ${SCRIPTS_DIR_FOR_MAKE}/msvc-ar.py")
+endif()
+
 add_custom_target(build
-    COMMAND ${CMAKE_COMMAND} -E env "VERILATOR_ROOT=$ENV{VERILATOR_ROOT}" ${VERILATOR_CMD} ${VERILATOR_FLAGS} ${INCLUDE_DIRS} ${SV_SOURCES} ${CXX_CFLAGS} ${LDFLAGS}
+    COMMAND ${CMAKE_COMMAND} -E env ${BUILD_ENV} ${VERILATOR_CMD} ${VERILATOR_FLAGS} ${INCLUDE_DIRS} ${SV_SOURCES} ${CXX_CFLAGS} ${LDFLAGS}
     DEPENDS ${SVUVM_LIB_DEPENDS}
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     COMMENT "Building Vtop with verilator"
 )
 
 if(WIN32)
+    # Windows PATH/PYTHONPATH are semicolon-separated, which is also CMake's
+    # list separator.  Without escaping, ${RUN_ENV} splits into extra argv
+    # entries and `cmake -E env` executes a bare PATH fragment as the command,
+    # failing with "no such file or directory" before Vtop.exe is ever started.
+    # Escape the separators already inside the environment variables too, not
+    # just the one we add, so each assignment stays a single argv.
+    string(REPLACE ";" "\\;" ESC_PATH "$ENV{PATH}")
+    string(REPLACE ";" "\\;" ESC_PYTHONPATH "${TEST_DIR};$ENV{PYTHONPATH}")
     set(RUN_ENV
         ${CMAKE_COMMAND} -E env
-        "PATH=${SVUVM_DIR};$ENV{PATH}"
-        "PYTHONPATH=${TEST_DIR};$ENV{PYTHONPATH}"
+        "PATH=${SVUVM_DIR}\;${ESC_PATH}"
+        "PYTHONPATH=${ESC_PYTHONPATH}"
     )
 else()
     set(RUN_ENV

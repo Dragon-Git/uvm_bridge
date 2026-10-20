@@ -52,9 +52,16 @@ file(GLOB SVUVM_SOURCES "src/svuvm/*.cpp")
 # On Windows, compile dpi_stub.c directly into the _svuvm module
 # (as object files) so that the VPI/SV DPI stubs are statically
 # linked into _svuvm.pyd. This avoids the need to link a separate
-# dpi_stub library while still satisfying the linker. At runtime,
-# when loaded inside a SystemVerilog simulator, the simulator's
-# real VPI symbols take precedence over these stubs.
+# dpi_stub library while still satisfying the linker.
+#
+# PE/COFF has no ELF-style global symbol interposition and MSVC has no weak
+# symbols, so these stubs are NOT overridden at runtime by the simulator.
+# Instead, the bindings in vpi_user_wrap.h resolve the real VPI entry points
+# at first use from the host executable's export table (GetProcAddress on
+# GetModuleHandle(NULL)), falling back to these stubs when the host does not
+# export them (e.g. the pyd is imported by a plain python.exe).  test/base_test
+# exports those symbols from Vtop.exe via generated /EXPORT: flags.
+#
 # The svuvm.def file (in inc/) controls the exported symbols so that
 # only PyInit__svuvm and the SV-facing DPI exports are visible to the
 # Python/SV environment, while VPI references remain private.

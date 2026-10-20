@@ -5,16 +5,36 @@
 #include "simulator_capabilities.h"
 
 #ifdef _WIN32
+#include <string>
 #include <windows.h>
+// GetProcAddress((HMODULE)NULL, ...) is illegal and always fails, so the old
+// RTLD_DEFAULT==NULL shim made every has_vpi_* probe report false on Windows.
+// The host EXE's export table is the correct "global scope" for a PE image.
 #ifndef RTLD_DEFAULT
-#define RTLD_DEFAULT NULL
+#define RTLD_DEFAULT ((void *)GetModuleHandle(NULL))
 #endif
-static void *dlsym(void *handle, const char *symbol) {
-  return (void *)GetProcAddress((HMODULE)handle, symbol);
+namespace {
+const char *&dl_error_state() {
+  static thread_local const char *state = nullptr;
+  return state;
 }
-#ifndef dlerror
-#define dlerror() ((const char *)NULL)
-#endif
+}  // namespace
+static void *dlsym(void *handle, const char *symbol) {
+  FARPROC proc = GetProcAddress((HMODULE)handle, symbol);
+  if (proc == nullptr) {
+    static thread_local std::string message;
+    message = std::string("symbol not found: ") + symbol;
+    dl_error_state() = message.c_str();
+    return nullptr;
+  }
+  dl_error_state() = nullptr;
+  return (void *)proc;
+}
+static const char *dlerror() {
+  const char *state = dl_error_state();
+  dl_error_state() = nullptr;  // POSIX dlerror() clears after reading.
+  return state;
+}
 #else
 #include <dlfcn.h>
 #endif
