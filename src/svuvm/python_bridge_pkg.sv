@@ -169,11 +169,17 @@ package python_bridge_pkg;
             end
         endfunction
 
-        function void kill(string name);
+        // IEEE 1800 defines process::kill/suspend/resume as functions and
+        // process::await as a task (resolved in Mantis 1424). Xcelium has been
+        // reported to reject calling these control methods from a function
+        // context, so the wrappers below are declared as tasks for simulator
+        // compatibility. They have no DPI export and no in-tree caller, so the
+        // change is behaviour-neutral.
+        task kill(string name);
             if (processes.exists(name)) begin
                 processes[name].kill();
             end
-        endfunction
+        endtask
 
         task await(string name);
             if (processes.exists(name)) begin
@@ -181,27 +187,27 @@ package python_bridge_pkg;
             end
         endtask
 
-        function void suspend(string name);
+        task suspend(string name);
             if (processes.exists(name)) begin
                 processes[name].suspend();
             end
-        endfunction
+        endtask
 
-        function void resume(string name);
+        task resume(string name);
             if (processes.exists(name)) begin
                 processes[name].resume();
             end
-        endfunction
+        endtask
 
         function int get_process_count();
             return processes.size();
         endfunction  
 
-        function void kill_all();
+        task kill_all();
             foreach (processes[name]) begin
                 processes[name].kill();
             end
-        endfunction
+        endtask
 
         function void clear();
             processes.delete();
