@@ -1,4 +1,5 @@
 recursive-include src/svuvm *.sv
+recursive-include src/svuvm *.c
 recursive-exclude src/svuvm *.cpp
 recursive-exclude test *
 recursive-include inc *

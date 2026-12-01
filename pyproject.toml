@@ -91,6 +91,7 @@ build.verbose = true
 logging.level = "INFO"
 wheel.exclude = [
     "**/*.cpp",
+    "**/*.c",
 ]
 
 # Standard PEP 621 dynamic-metadata hook: tell scikit-build-core to

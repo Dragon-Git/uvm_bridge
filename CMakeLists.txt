@@ -56,11 +56,12 @@ add_custom_command(
 # 收集源文件
 file(GLOB SVUVM_SOURCES "src/svuvm/*.cpp")
 
-# 创建nanobind模块
+# 创建nanobind模块：compat 作为独立 TU 编入 .so，不随 wheel 分发源码。
 nanobind_add_module(
   _svuvm
   NOMINSIZE
   ${SVUVM_SOURCES}
+  src/svuvm/uvm11_compat.c
 )
 
 # 添加代码生成的依赖 - 使用自定义目标而非直接引用文件路径

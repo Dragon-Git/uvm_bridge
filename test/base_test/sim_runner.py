@@ -492,30 +492,65 @@ def _cocotb_config(python, option, required=True):
 
 
 def _cocotb_build(python, build_dir, uvm_home, cocotb_lib_dir, verilator_cpp):
-    """Compile the cocotb top with the same svuvm/UVM sources as base_test."""
+    """Compile the cocotb top with the version-decoupled DPI source set.
+
+    UVM 1.1 has no report DPI: its ``uvm_dpi.cc`` neither references
+    ``m__uvm_report_dpi`` (the only object that pulled ``Vtop__Dpi.o`` out of
+    ``Vtop__ALL.a`` on newer versions) nor carries the with-arg svcmd getter.
+    Linking that file directly therefore leaves every SV export undefined and
+    lets the version-specific getter shape decide the ABI of the DPI call.
+    Use the same adapter + independent VPI TU + per-version svcmd TU as the
+    passing base_test HDL backend for every UVM version, and force the SV
+    export object into the link with ``-u``; symbol arbitration then always
+    picks the tested version's own getter.
+    """
     sv_file, so_file, _flag, ldflags = _svuvm_config(python)
     jobs = _nproc()
     pre = ["-LDFLAGS", "-Wl,--no-as-needed"] if platform.system() == "Linux" else []
     post = ["-LDFLAGS", "-Wl,--as-needed"] if platform.system() == "Linux" else []
-    cflags = f"-I{uvm_home / 'dpi'} -I{ROOT / 'inc'} -DVERILATOR -DUVM_NO_MALLOC"
+    uvm_home = Path(uvm_home)
+    svcmd_src = uvm_home / "dpi" / "uvm_svcmd_dpi.c"
+    if not svcmd_src.is_file():
+        raise SimError(f"cocotb UVM svcmd source not found: {svcmd_src}")
+    build_dir = Path(build_dir)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    # Independent C-linkage TU: UVM 1.1's no-arg getter would clash with
+    # inc/uvm_dpi.h's with-arg declaration inside the adapter's TU.
+    svcmd_tu = build_dir / "uvm_svcmd_dpi_tu.cpp"
+    svcmd_tu.write_text(_svcmd_tu_source(svcmd_src), encoding="utf-8")
+
+    cflags = (
+        f"-I{uvm_home / 'dpi'} -I{ROOT / 'inc'} -I{TEST_DIR} "
+        "-DVERILATOR -DUVM_NO_MALLOC -DUVM_VERILATOR -Wno-format-security"
+    )
+    if (uvm_home / "dpi" / "uvm_hdl_polling.c").is_file():
+        cflags += " -DUVM_HDL_POLLING"
     # Keep every cocotb VPI library in the link: the simulator binary resolves
     # these symbols through GPI_USERS at run time instead of via a direct call.
+    # -u forces Vtop__Dpi.o out of Vtop__ALL.a even on UVM 1.1, where no C
+    # source references an SV export and compat lives only inside _svuvm.so.
     cocotb_ldflags = (
-        f"{ldflags} -L{cocotb_lib_dir} -Wl,-rpath,{cocotb_lib_dir} -lcocotbvpi_verilator"
+        f"{ldflags} -L{cocotb_lib_dir} -Wl,-rpath,{cocotb_lib_dir} "
+        "-lcocotbvpi_verilator -Wl,-u,svuvm_report_dpi"
     )
     cmd = [
         "verilator", "-j", str(jobs), "--vpi", "-cc", "--exe", "--build", "--timing",
         "-top", "top", "-Mdir", build_dir, "--output-groups", str(jobs),
-        *VERILATOR_WARNINGS,
+        # UVM 1.x emits %Warning-NONSTD for $psprintf; keep the cocotb leg
+        # compatible with every version in the matrix, like the HDL backend.
+        *VERILATOR_WARNINGS, "-Wno-fatal",
         # +incdir for the UVM package AND for the installed svuvm package:
         # python_bridge_pkg.sv includes python_bridge_pkg_export.svh from its
         # own directory. Omitting the second one was the cause of CI failure
         # 45630027133; keep it here as well as in _verilator_build/lint.
         f"+incdir+{uvm_home}", f"+incdir+{Path(sv_file).parent}",
-        uvm_home / "dpi" / "uvm_dpi.cc", uvm_home / "uvm_pkg.sv",
+        uvm_home / "uvm_pkg.sv",
         *pre, sv_file, so_file,
         "-LDFLAGS", cocotb_ldflags,
         COCOTB_TOP_SV, "-CFLAGS", cflags, *post,
+        TEST_DIR / "uvm_hdl_vpi.c",
+        TEST_DIR / "uvm_dpi_adapter.cc",
+        svcmd_tu,
         verilator_cpp,
     ]
     # ccache keys a compilation by the command line, but clang's PCH stores

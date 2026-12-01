@@ -155,6 +155,16 @@ const char *uvm_dpi_get_next_arg_c(int init) { (void)init; return (const char *)
 char *uvm_dpi_get_tool_name_c(void) { return (char *)"stub-simulator"; }
 char *uvm_dpi_get_tool_version_c(void) { return (char *)"0.0"; }
 
+/* SV-side export stub for the UVM 1.x report bridge.  In a real simulation
+ * python_bridge_pkg.sv provides the definition; this no-op exists only so the
+ * standalone stub-generation build has the symbol when uvm11_compat.c's weak
+ * m_uvm_report_dpi references it. */
+void svuvm_report_dpi(int severity, const char *id, const char *message,
+                      int verbosity, const char *filename, int line) {
+    (void)severity; (void)id; (void)message;
+    (void)verbosity; (void)filename; (void)line;
+}
+
 /* ===== DPI Export stubs (from SystemVerilog to C++) ===== */
 /* 此段由 scripts/generate_dpi_stub.py 自动生成，请勿手工修改。
  * 若需要新增 export function，请在 src/svuvm/python_bridge_pkg.sv
