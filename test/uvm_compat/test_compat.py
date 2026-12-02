@@ -1,9 +1,12 @@
 """The UVM version compatibility matrix, as pytest.
 
-Two legs, one table. The verilator leg lints (see base_test/sim_runner.py)
-because upstream UVM only gains a Verilator backend in 2020-3.2, so earlier
-versions cannot be built at all; the xezim leg runs the base test against each
-version.
+Three legs: the verilator leg lints (see base_test/sim_runner.py) because
+upstream UVM only gains a Verilator backend in 2020-3.2, so earlier versions
+cannot be built through the stock path; the xezim leg runs the base test; and
+the verilator-run leg runs the same base test through the two-leg shared
+``test/base_test/uvm_dpi_adapter.cc`` adapter and ``test/base_test/uvm_hdl_vpi.c``
+VPI TU, which builds on all 10 versions from 1.2 onward without
+the stock Verilator backend.
 
 Every combination carries the outcome it has today, measured rather than
 assumed, and the test passes when the two agree. That makes this a "nothing
@@ -11,8 +14,9 @@ changed" check rather than an "everything passes" one, which is what a
 compatibility matrix is for: a known gap stays quiet, and either kind of change
 - a version that starts failing, or one that starts passing - turns the job red.
 
-    pytest -m lint -n auto test/uvm_compat   # the verilator leg
-    pytest -m run  -n auto test/uvm_compat   # the xezim leg
+    pytest -m lint          -n auto test/uvm_compat   # the verilator lint leg
+    pytest -m run           -n auto test/uvm_compat   # the xezim run leg
+    pytest -m verilator_run -n auto test/uvm_compat   # the verilator run leg
 """
 
 import os
@@ -35,9 +39,8 @@ import sim_runner  # noqa: E402
 # --max-time, so a zero exit alone does not mean the test ran to the end.
 FINISHED = "所有新增API测试完成"
 
-# tag, expected outcome. The xezim list is a subset of the verilator one: the
-# base test needs a UVM whose DPI source layout xezim's adapter can compile,
-# which means 1.2 or later, while every version can be linted.
+# tag, expected outcome. Both run legs cover 1.1a/1.1d via a version-decoupled
+# adapter; the verilator lint leg covers all 15 tags.
 VERILATOR = [
     ("uvm-1.0p1", "fail"),
     ("uvm-1.1a", "pass"),
@@ -56,6 +59,30 @@ VERILATOR = [
     ("uvm-2020-3.2", "pass"),
 ]
 XEZIM = [
+    ("uvm-1.1a", "pass"),
+    ("uvm-1.1d", "pass"),
+    ("uvm-1.2", "pass"),
+    ("uvm-2017-0.9", "pass"),
+    ("uvm-2017-1.0", "pass"),
+    ("uvm-2017-1.1", "pass"),
+    ("uvm-2020-1.0", "pass"),
+    ("uvm-2020-1.1", "pass"),
+    ("uvm-2020-2.0", "pass"),
+    ("uvm-2020-3.0", "pass"),
+    ("uvm-2020-3.1", "pass"),
+    ("uvm-2020-3.2", "pass"),
+]
+# Both run legs cover UVM 1.1a/1.1d via version-decoupled adapters. UVM 1.1
+# has no report DPI; the unconditional compat bridge (src/svuvm/uvm11_compat.c,
+# zero probing) routes Python reports through the SV svuvm_report_dpi export
+# into the real report server, so the full base test passes on these two
+# versions too. (1.0p1/1.1b/1.1c remain fails for their own upstream reasons -
+# see docs/uvm-version-compatibility.md §3.1/§3.2.)
+# 2017-1.1's uncast nested stream (verilator issue #9414) is fixed upstream in
+# verilator nightly b90547e6+; no source workaround is needed any more.
+VERILATOR_RUN = [
+    ("uvm-1.1a", "pass"),
+    ("uvm-1.1d", "pass"),
     ("uvm-1.2", "pass"),
     ("uvm-2017-0.9", "pass"),
     ("uvm-2017-1.0", "pass"),
@@ -115,6 +142,11 @@ def _sim(sim, mode, tag, home, log):
         build = None
     elif mode == "run" and sim == "xezim":
         build = ROOT / "test" / "base_test" / f"build.uvm-compat.{tag}"
+    elif mode == "run" and sim == "verilator":
+        # verilator-run gets its own directory, isolated from both the
+        # xezim build.* and the manual build.vlt-hdl* — a per-version
+        # name so parallel workers cannot clobber each other's objects.
+        build = ROOT / "test" / "base_test" / f"build.vlt-compat.{tag}"
     elif mode == "run":
         build = ROOT / f"build.uvm-compat.{tag}"
     else:
@@ -125,6 +157,14 @@ def _sim(sim, mode, tag, home, log):
 
     if mode == "lint":
         rc, text = sim_runner.lint(uvm_home=home)
+    elif mode == "run" and sim == "verilator":
+        # Go straight to the opt-in verilator HDL path.
+        # verilator_hdl_run takes uvm_home as the src dir directly (it reads
+        # uvm_pkg.sv and uvm_home/dpi/*), so _check passes root/src for this
+        # leg. extra_env is empty — no XEZIM_PREFIX, no toolchain coupling.
+        rc, text = sim_runner.verilator_hdl_run(
+            sys.executable, build, home, {}
+        )
     else:
         rc, text = sim_runner.run(sim, uvm_home=home, build_dir=build)
     log.write_text(text, encoding="utf-8", errors="replace")
@@ -138,9 +178,11 @@ def _check(sim, tag, expect, mode):
         pytest.fail("XEZIM_PREFIX is unset - the xezim leg needs its build", pytrace=False)
 
     root = _checkout(tag)
-    # The two legs point at different things: verilator is given the src
-    # directory itself, while xezim is given its parent and appends /src.
-    home = root / "src" if mode == "lint" else root
+    # The legs point at different things: verilator (lint and the run
+    # adapter) is given the src directory itself — verilator_hdl_build reads
+    # uvm_home/uvm_pkg.sv and uvm_home/dpi/* — while xezim is given its parent
+    # and appends /src internally.
+    home = root if (mode == "run" and sim == "xezim") else root / "src"
 
     log = LOG_DIR / f"uvm-compat.{tag}.{sim}.{mode}.log"
     rc, text = _sim(sim, mode, tag, home, log)
@@ -180,3 +222,13 @@ def test_verilator_lint(tag, expect):
 @pytest.mark.parametrize("tag,expect", XEZIM, ids=[t for t, _ in XEZIM])
 def test_xezim_run(tag, expect):
     _check("xezim", tag, expect, "run")
+
+
+# The verilator run leg is a NEW marker, not a reuse of `-m run`: the
+# existing `-m run` job has no verilator installed and the `-m lint` job has
+# no need for the full base-test build. A dedicated marker keeps both legs
+# byte-identical and lets the new CI job install only what it needs.
+@pytest.mark.verilator_run
+@pytest.mark.parametrize("tag,expect", VERILATOR_RUN, ids=[t for t, _ in VERILATOR_RUN])
+def test_verilator_run(tag, expect):
+    _check("verilator", tag, expect, "run")

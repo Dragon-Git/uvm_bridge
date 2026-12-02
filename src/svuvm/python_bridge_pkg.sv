@@ -169,11 +169,17 @@ package python_bridge_pkg;
             end
         endfunction
 
-        function void kill(string name);
+        // IEEE 1800 defines process::kill/suspend/resume as functions and
+        // process::await as a task (resolved in Mantis 1424). Xcelium has been
+        // reported to reject calling these control methods from a function
+        // context, so the wrappers below are declared as tasks for simulator
+        // compatibility. They have no DPI export and no in-tree caller, so the
+        // change is behaviour-neutral.
+        task kill(string name);
             if (processes.exists(name)) begin
                 processes[name].kill();
             end
-        endfunction
+        endtask
 
         task await(string name);
             if (processes.exists(name)) begin
@@ -181,27 +187,27 @@ package python_bridge_pkg;
             end
         endtask
 
-        function void suspend(string name);
+        task suspend(string name);
             if (processes.exists(name)) begin
                 processes[name].suspend();
             end
-        endfunction
+        endtask
 
-        function void resume(string name);
+        task resume(string name);
             if (processes.exists(name)) begin
                 processes[name].resume();
             end
-        endfunction
+        endtask
 
         function int get_process_count();
             return processes.size();
         endfunction  
 
-        function void kill_all();
+        task kill_all();
             foreach (processes[name]) begin
                 processes[name].kill();
             end
-        endfunction
+        endtask
 
         function void clear();
             processes.delete();
@@ -906,6 +912,38 @@ package python_bridge_pkg;
 `else
         server.report_summarize();
 `endif
+    endfunction
+
+    // UVM 1.x report DPI bridge (generated export lives in the EXPORT_DPIC
+    // region below, so this function is exported to C on every version and
+    // every simulator).  On UVM <= 1.1 there is no report DPI at all, so the
+    // weak m_uvm_report_dpi in uvm11_compat.c calls this export to route
+    // Python uvm_report/uvm_info/uvm_error into the real report server.
+    //
+    // Dispatch by severity through the four global uvm_report_* functions.
+    // These are the ONLY report entry points that exist in every supported
+    // release: the generic global uvm_report() was added in 1.1d, and the
+    // uvm_root.uvm_report() method in 1.1d/1.2, so neither could be used for a
+    // bridge that must compile on 1.1a/b/c.  uvm_report_info/warning/error/
+    // fatal are included in uvm_pkg (base/uvm_globals.svh) on all versions and
+    // delegate to uvm_root -> uvm_report_server.process_report(), which
+    // unconditionally does incr_severity_count/incr_id_count.  The counts read
+    // back by get_severity_count/get_id_count are therefore real.  On UVM 1.2
+    // the strong m_uvm_report_dpi from uvm_common.c wins the symbol arbitration
+    // and this export is simply never called - behaviour is unchanged.
+    //
+    // Note: uvm_report_warning/error/fatal ignore the verbosity argument by
+    // UVM definition; uvm_report_info honours it.  That matches UVM's own
+    // severity semantics and keeps the report-server path identical.
+    function automatic void svuvm_report_dpi(int severity, string id, string message,
+                                             int verbosity, string filename, int line);
+        case (uvm_severity'(severity))
+            UVM_INFO:    uvm_report_info   (id, message, verbosity, filename, line);
+            UVM_WARNING: uvm_report_warning (id, message, verbosity, filename, line);
+            UVM_ERROR:   uvm_report_error   (id, message, verbosity, filename, line);
+            UVM_FATAL:   uvm_report_fatal   (id, message, verbosity, filename, line);
+            default:     uvm_report_info    (id, message, verbosity, filename, line);
+        endcase
     endfunction
 
     // Base16 encoding and decoding functions

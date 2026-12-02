@@ -71,6 +71,14 @@ xezim_cov.json
 # cocotb per-backend build products (also covered by the global build/ rule)
 /test/cocotb_test/build/
 
+# T01/T02 verilator public_flat_rw HDL backend build products.
+# The global `build/` rule does not match `build.vlt-hdl`, so list it explicitly.
+/test/base_test/build.vlt-hdl*/
+
+# T04 verilator-run UVM compatibility matrix build products (one per version tag).
+# Isolated from build.vlt-hdl* (manual runs) and build.uvm-compat.* (xezim leg).
+/test/base_test/build.vlt-compat.*/
+
 # RAL generated artefacts. Path-limited so a legitimate source directory with
 # one of these names elsewhere in the tree is never ignored by accident.
 /test/pyral_test/gen/
