@@ -920,6 +920,10 @@ def xezim_run(python, build_dir, uvm_home, max_time, extra_env, config=None):
         dpi_src, hdl_src, svcmd_tu, "-o", dpi_so,
     ], timeout=_build_timeout())
     if proc.returncode != 0:
+        # Keep the compiler output next to the other logs so a simulator-only
+        # failure (e.g. Apple clang rejecting something g++ accepts) is still
+        # diagnosable from CI artifacts.
+        (build_dir / "dpi_build.log").write_text(_output(proc), encoding="utf-8")
         return proc.returncode, _output(proc)
 
     env = os.environ.copy()

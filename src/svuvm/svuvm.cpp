@@ -158,6 +158,13 @@ void wrap_walk_level(int lvl, std::vector<std::string> args, int cmd) {
 
 } // extern "C"
 
+// Defined in uvm11_compat.c.  Calls the SV export directly so the Python
+// report path does not depend on weak/strong symbol arbitration, which differs
+// between ELF and Mach-O.
+extern "C" void svuvm_report_from_python(int severity, const char *id,
+                                         const char *message, int verbosity,
+                                         const char *filename, int linenum);
+
 void wrap_uvm_report(const char *message, int verbosity, int severity) {
   try {
     nb::object inspect = nb::module_::import_("inspect");
@@ -173,18 +180,16 @@ void wrap_uvm_report(const char *message, int verbosity, int severity) {
       // Explicitly clear the frame reference to break reference cycles
       current_frame = nb::none();
 
-      m_uvm_report_dpi(severity, const_cast<char *>(funcname.c_str()),
-                       const_cast<char *>(message), verbosity,
-                       const_cast<char *>(filename.c_str()), lineno);
+      svuvm_report_from_python(severity, funcname.c_str(), message, verbosity,
+                               filename.c_str(), lineno);
     } else {
       std::cout << "currentframe is not available!" << std::endl;
     }
   } catch (const std::exception &e) {
     std::cerr << "Error in wrap_uvm_report: " << e.what() << std::endl;
     // Fallback to basic reporting without frame info
-    m_uvm_report_dpi(severity, const_cast<char *>("unknown_function"),
-                     const_cast<char *>(message), verbosity,
-                     const_cast<char *>("unknown_file"), 0);
+    svuvm_report_from_python(severity, "unknown_function", message, verbosity,
+                             "unknown_file", 0);
   }
 }
 
@@ -1238,9 +1243,8 @@ NB_MODULE(_svuvm, m) {
       "uvm_report",
       [](int severity, const char *id, const char *message, int verbosity,
          const char *file, int linenum) {
-        m_uvm_report_dpi(severity, const_cast<char *>(id),
-                         const_cast<char *>(message), verbosity,
-                         const_cast<char *>(file), linenum);
+        svuvm_report_from_python(severity, id, message, verbosity, file,
+                                 linenum);
       },
       "report function", nb::arg("severity"), nb::arg("id"), nb::arg("message"),
       nb::arg("verbosity"), nb::arg("file"), nb::arg("linenum"));

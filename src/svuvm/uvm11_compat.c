@@ -80,17 +80,27 @@ SVUVM_WEAK char *dpi_get_tool_name_c(void);
 SVUVM_WEAK char *dpi_get_tool_version_c(void);
 
 /*---------------------------------------------------------------------------
- * Report bridge: the ONLY route by which Python reports reach UVM on 1.x.
+ * Report bridge: the route by which Python reports reach UVM.
  *
  * The SV export lives in python_bridge_pkg, so a DPI call into it needs that
  * package's scope.  Simulators disagree on the scope spelling: Icarus/Verilator
  * use "python_bridge_pkg", Incisive/NCSC use "python_bridge_pkg::".  Probe at
- * runtime and keep the previous scope across the call.  If no scope resolves
- * (e.g. the standalone dpi_stub build), call directly - the stub is a no-op.
+ * runtime, then fall back to the caller's scope: the Python bindings always
+ * enter through an imported task/function, so svGetScope() is the test
+ * component that triggered the report and is valid even when the package
+ * itself is not name-addressable.  Keep the previous scope across the call.
+ * If no scope resolves at all (e.g. the standalone dpi_stub build), call
+ * directly - the stub is a no-op.
  *
+ * svuvm_report_from_python is the entry point used by svuvm.cpp.  Routing the
+ * Python path through the SV export directly (instead of m_uvm_report_dpi)
+ * keeps it identical on every platform: Mach-O two-level namespaces and ELF
+ * global lookup disagree about whether the weak m_uvm_report_dpi in this TU or
+ * UVM's strong one wins, and macOS used to pick the former, silently changing
+ * the report path.
  *---------------------------------------------------------------------------*/
-SVUVM_WEAK void m_uvm_report_dpi(int severity, char *id, char *message,
-                                 int verbosity, char *file, int linenum) {
+void svuvm_report_from_python(int severity, const char *id, const char *message,
+                              int verbosity, const char *filename, int linenum) {
   static const char *const scope_names[] = {"python_bridge_pkg", "python_bridge_pkg::"};
   svScope target = NULL;
   svScope saved = NULL;
@@ -102,15 +112,23 @@ SVUVM_WEAK void m_uvm_report_dpi(int severity, char *id, char *message,
       break;
     }
   }
+  if (target == NULL) {
+    target = svGetScope();
+  }
   if (target != NULL) {
     saved = svSetScope(target);
   }
 
-  svuvm_report_dpi(severity, id, message, verbosity, file, linenum);
+  svuvm_report_dpi(severity, id, message, verbosity, filename, linenum);
 
   if (target != NULL) {
     (void)svSetScope(saved);
   }
+}
+
+SVUVM_WEAK void m_uvm_report_dpi(int severity, char *id, char *message,
+                                 int verbosity, char *file, int linenum) {
+  svuvm_report_from_python(severity, id, message, verbosity, file, linenum);
 }
 
 /* Copied verbatim from UVM 1.2 src/dpi/uvm_common.c (int_str_max). */

@@ -157,3 +157,17 @@ jobs:
       # would make the requested dual backend silent fiction.
       run: |
         SVUVM_BACKENDS=verilator RAL_STRICT=1 python3 -m pytest -v test/renode_test -m ral
+
+    - name: Upload simulation logs
+      # The pytest step already prints the simulator output on failure, but a
+      # backend-only failure (macOS passes on Linux) needs the exact harness
+      # log: xezim.log holds the simulation transcript, dpi_build.log the
+      # runtime DPI shim compile. Both are cheap and only uploaded when red.
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: xezim-logs-${{ runner.os }}-${{ runner.arch }}
+        path: |
+          test/**/build/**/*.log
+          test/**/build/**/dpi_build.log
+        if-no-files-found: ignore
