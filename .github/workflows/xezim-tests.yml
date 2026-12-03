@@ -16,7 +16,7 @@ jobs:
     runs-on: ${{ inputs.os }}
     # The artifact is built from xezim main, which is newer than this release.
     env:
-      XEZIM_VERSION: 0.11.1
+      XEZIM_VERSION: 0.11.7
     steps:
     - uses: actions/checkout@v7
       with:

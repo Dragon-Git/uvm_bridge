@@ -11,8 +11,8 @@
 [![PyPI downloads](https://img.shields.io/pypi/dm/svuvm)](https://pypi.org/project/svuvm)
 [![Python 3.9–3.14](https://img.shields.io/badge/python-3.9%E2%80%933.14-blue)](https://pypi.org/project/svuvm)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20Linux%20arm64%20%7C%20macOS%20arm64-lightgrey)](https://pypi.org/project/svuvm)
-[![Simulators](https://img.shields.io/badge/simulators-Verilator%205.x%20%7C%20xezim%200.11.2%20%7C%20VCS-brightgreen)](docs/simulators.md)
-[![UVM](https://img.shields.io/badge/UVM-1.2%20%7C%202017%20%7C%202020-informational)](docs/uvm-version-compatibility.md)
+[![Simulators](https://img.shields.io/badge/simulators-Verilator%205.x%20%7C%20xezim%200.11.7%20%7C%20VCS-brightgreen)](docs/simulators.md)
+[![UVM](https://img.shields.io/badge/UVM-1.0p1%E2%80%931.2%20%7C%202017%20%7C%202020-informational)](docs/uvm-version-compatibility.md)
 [![Stars](https://img.shields.io/github/stars/Dragon-Git/uvm_bridge)](https://github.com/Dragon-Git/uvm_bridge/stargazers)
 [![Issues](https://img.shields.io/github/issues/Dragon-Git/uvm_bridge)](https://github.com/Dragon-Git/uvm_bridge/issues)
 [![Open PRs](https://img.shields.io/github/issues-pr/Dragon-Git/uvm_bridge)](https://github.com/Dragon-Git/uvm_bridge/pulls)
@@ -43,15 +43,17 @@ svuvm 是一款硬件验证框架, 通过该框架，用户可以在 Python 中�
 | IEEE 1800.2-2017（0.9、1.0、1.1） | 是 | 是 | 是 |
 | IEEE 1800.2-2020（1.0 … 3.2） | 是 | 是 | 是 |
 | 1.1a、1.1d | 是 | 是 | 是 |
-| 1.1b、1.1c | 是 | 否 | 否 |
-| 1.0p1 | 部分 | 否 | 否 |
+| 1.1b、1.1c | 是 | 是 | 是 |
+| 1.0p1 | 部分 | 否 | 是 |
 
-版本矩阵的 lint 腿只做接口比对，不构建运行，以便用同一套检查覆盖所有 UVM 版本。`--hdl-backend
-verilator-flat` 这条路径（标准 IEEE 1800 VPI，`test/base_test/uvm_dpi_adapter.cc` +
-`uvm_hdl_vpi.c`）实际构建并运行其中 12 个；svcmd/regex 的 12 个 DPI 符号改由 `_svuvm.so`
-提供（`src/svuvm/uvm_dpi_svcmd.c`，全部 weak 导出），DUT 不再编译任何 UVM 的 C 源。1.0p1 缺
-桥接层用到的三个 API，在 xezim 上也会停在桥自身的 API 探针；1.1b 和 1.1c 在 Verilator 下因 UVM
-自身的缺陷编译失败，但在 xezim 上可完整运行。三者都是上游限制，这里不做绕过。
+版本矩阵的 lint 腿只做接口比对，不构建运行，以便用同一套检查覆盖所有 UVM 版本，15 个 tag
+全部通过。`--hdl-backend verilator-flat` 这条路径（标准 IEEE 1800 VPI，`test/base_test/uvm_dpi_adapter.cc`
++ `uvm_hdl_vpi.c`）实际构建并运行其中 14 个；svcmd/regex 的 12 个 DPI 符号由 `_svuvm.so`
+提供（`src/svuvm/uvm_dpi_svcmd.c`，全部 weak 导出），DUT 不编译任何 UVM 的 C 源。1.1b/1.1c
+从 tlm2 调用 `uvm_record_attribute`，却只为 Questa/VCS/INCA 定义了它，因此仅对这两个 tag 在
+`uvm_pkg.sv` 之前注入 `inc/uvm_record_attribute_compat.svh`。1.0p1 经 4 处 `UVM_VERSION_1_0`
+条件编译后能通过 lint，但运行时接口仍与桥错位（Verilator 上仅 37 项通过、38 项失败、42 项跳过）；
+在 xezim 上则停在第 7 项 `config_db` 的 objection 负计数。
 
 ## 仿真器
 

@@ -5,8 +5,7 @@ upstream UVM only gains a Verilator backend in 2020-3.2, so earlier versions
 cannot be built through the stock path; the xezim leg runs the base test; and
 the verilator-run leg runs the same base test through the two-leg shared
 ``test/base_test/uvm_dpi_adapter.cc`` adapter and ``test/base_test/uvm_hdl_vpi.c``
-VPI TU, which builds on all 10 versions from 1.2 onward without
-the stock Verilator backend.
+VPI TU, which builds on 14 of the 15 tags without the stock Verilator backend.
 
 Every combination carries the outcome it has today, and the test passes when
 the two agree: a known gap stays quiet, while a version that starts failing or
@@ -40,13 +39,13 @@ import sim_runner  # noqa: E402
 # --max-time, so a zero exit alone does not mean the test ran to the end.
 FINISHED = "所有新增API测试完成"
 
-# tag, expected outcome. Both run legs cover 1.1a/1.1d via a version-decoupled
-# adapter; the verilator lint leg covers all 15 tags.
+# tag, expected outcome. Both run legs cover 1.1a/1.1b/1.1c/1.1d via a
+# version-decoupled adapter; the verilator lint leg covers all 15 tags.
 VERILATOR = [
-    ("uvm-1.0p1", "fail"),
+    ("uvm-1.0p1", "pass"),
     ("uvm-1.1a", "pass"),
-    ("uvm-1.1b", "fail"),
-    ("uvm-1.1c", "fail"),
+    ("uvm-1.1b", "pass"),
+    ("uvm-1.1c", "pass"),
     ("uvm-1.1d", "pass"),
     ("uvm-1.2", "pass"),
     ("uvm-2017-0.9", "pass"),
@@ -75,17 +74,16 @@ XEZIM = [
     ("uvm-2020-3.1", "pass"),
     ("uvm-2020-3.2", "pass"),
 ]
-# Both run legs cover UVM 1.1a/1.1d. UVM 1.1 has no report DPI; the compat
-# bridge in src/svuvm/uvm11_compat.c routes Python reports through the SV
-# svuvm_report_dpi export into the real report server, so 1.1a/1.1d run in
-# both legs. 1.1b/1.1c run under xezim; their tlm2 recording macros lack a
-# non-Questa fallback, which lint/verilator would hit (see §3.1).
-# 1.0p1 is not in this leg: it builds, but its runtime API surface diverges
-# (§3.2).
-# 2017-1.1's uncast nested stream (verilator issue #9414) is fixed upstream in
-# verilator nightly b90547e6+; no source workaround is needed.
+# UVM 1.1 has no report DPI; the compat bridge in src/svuvm/uvm11_compat.c
+# routes Python reports through the SV svuvm_report_dpi export into the real
+# report server, so 1.1a/1.1d run in both legs. 1.1b/1.1c need the pre-include
+# shim inc/uvm_record_attribute_compat.svh for their tlm2 recording macros
+# (see docs/uvm-version-compatibility.md §3.1). 1.0p1 is not in this leg: it
+# builds, but its runtime API surface diverges (§3.2).
 VERILATOR_RUN = [
     ("uvm-1.1a", "pass"),
+    ("uvm-1.1b", "pass"),
+    ("uvm-1.1c", "pass"),
     ("uvm-1.1d", "pass"),
     ("uvm-1.2", "pass"),
     ("uvm-2017-0.9", "pass"),

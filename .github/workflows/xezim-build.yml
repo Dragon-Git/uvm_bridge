@@ -67,7 +67,7 @@ jobs:
         llvm-ar --version
         llvm-ranlib --version
 
-    # Built from main rather than from a release: main is newer than 0.11.1.
+    # Built from main rather than from a release: main is newer than 0.11.7.
     - name: Build xezim from main
       if: steps.cache.outputs.cache-hit != 'true'
       env:

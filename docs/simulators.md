@@ -13,9 +13,10 @@ xezim 在运行期加载。
 | Xcelium | 是（含 UVM 1.1） | **未实跑**：无 runner、无 license，仅保证代码正确 |
 
 Verilator 有两条路径：**默认**（官方 `uvm_dpi.cc`，仅对 2020-3.2 完整构建）与 **opt-in 标准 VPI**
-（`--hdl-backend verilator-flat`，版本解耦 adapter + 独立 VPI 后端 TU，可对 12 个版本
-实跑——1.1a、1.1d 与 1.2 起的 10 个，见下文与版本矩阵）。两条路径的命令与边界不同，下文分别说明；本文默认小节给出的是默认
-官方路径。
+（`--hdl-backend verilator-flat`，版本解耦 adapter + 独立 VPI 后端 TU，可对 14 个版本
+实跑——1.1a、1.1b、1.1c、1.1d 与 1.2 起的 10 个，见下文与版本矩阵）。1.1b/1.1c 另需
+`inc/uvm_record_attribute_compat.svh` 补上它们缺失的 `` `uvm_record_attribute ``。两条路径的
+命令与边界不同，下文分别说明；本文默认小节给出的是默认官方路径。
 
 CI 只覆盖 Verilator 与 xezim 两条路径。VCS / Xcelium / Questa 按下文接入，未纳入自动化验证，
 只保证接入代码正确；真实运行验证在 Verilator 与 xezim 双路径完成（`pytest -m verilator_run` /
@@ -108,7 +109,7 @@ verilator -j "$(nproc)" --vpi --binary -top top -Mdir build \
 PYTHONPATH=$PWD ./build/Vtop +UVM_TESTNAME=example_test
 ```
 
-四处需要注意。
+下面几处需要注意。
 
 **Verilator 需要包含 suspendable DPI export 的版本。** 该功能由上游
 [PR #8863](https://github.com/verilator/verilator/pull/8863) 于 2026-11-12 合入：启用
@@ -165,7 +166,7 @@ svcmd 的 12 个 DPI 符号与 compat 都由 `_svuvm.so` 提供（见上文）�
 编译单元 `test/base_test/uvm_hdl_vpi.c` 以**标准 IEEE 1800 VPI** 实现
 （`vpi_handle_by_name` 按名命中 + `vpi_get_value`/`vpi_put_value` 读写 +
 `read-modify-write` 保高位），错误经 weak `m_uvm_report_dpi` 汇入真实 report server。这条路径
-可对 1.1a 起的 12 个版本实跑完整 `base_test`（CI 中为 `pytest -m verilator_run`），无需 UVM
+可对 1.1a 起的 14 个版本实跑完整 `base_test`（CI 中为 `pytest -m verilator_run`），无需 UVM
 自带 Verilator 后端。`uvm-2017-1.1` 的无 cast 嵌套 stream 需 verilator nightly `b90547e6`
 （commit `ced21b319`）或更新版本，见 [uvm-version-compatibility.md](uvm-version-compatibility.md)。
 

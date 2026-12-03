@@ -351,6 +351,41 @@ def _verdict(rc, out, sim, config=None):
     return 0, out
 
 
+def _record_attribute_shim(uvm_home):
+    """Return the ``uvm_record_attribute`` pre-include shim when needed.
+
+    UVM 1.1b/1.1c expand ``uvm_record_field`` from
+    ``tlm2/uvm_tlm2_generic_payload.svh`` into ``uvm_record_attribute``, but
+    define that macro only under QUESTA/VCS/INCA.  Verilator defines none of
+    them, so elaboration stops with "Define or directive not defined".
+
+    From 1.1d on the macro is wrapped in ``ifndef uvm_record_attribute`` and
+    gets an ``else`` branch of its own (1.2 records through
+    ``uvm_recorder::record_generic``), so those releases are detected and
+    skipped -- overlaying an empty macro there would silently disable
+    transaction recording.
+    """
+    uvm_home = Path(uvm_home)
+    try:
+        tlm2 = (uvm_home / "tlm2" / "uvm_tlm2_generic_payload.svh").read_text(
+            encoding="utf-8", errors="ignore"
+        )
+        defs = (uvm_home / "macros" / "uvm_object_defines.svh").read_text(
+            encoding="utf-8", errors="ignore"
+        )
+    except OSError:
+        return None
+    if "`uvm_record_field" not in tlm2 and "`uvm_record_attribute" not in tlm2:
+        return None
+    if "`uvm_record_attribute" not in defs:
+        return None
+    # 1.1d/1.2 already self-heal with a default branch.
+    if "`ifndef uvm_record_attribute" in defs:
+        return None
+    shim = ROOT / "inc" / "uvm_record_attribute_compat.svh"
+    return shim if shim.is_file() else None
+
+
 def _verilator_build(python, build_dir, uvm_home, config=None):
     sv_file, so_file, _flag, ldflags = _svuvm_config(python)
     # _svuvm.so now carries the compatible DPI definitions, so its references to
@@ -368,7 +403,8 @@ def _verilator_build(python, build_dir, uvm_home, config=None):
     # replace it (uvm_hdl_* via standard VPI, regex via uvm_regex.cc), and UVM
     # 1.2's uvm_hdl.c is a vendor-backend switch that #error's without
     # VCS/QUESTA/INCA.
-    core_sources = [uvm_home / "uvm_pkg.sv"]
+    shim = _record_attribute_shim(uvm_home)
+    core_sources = [*([shim] if shim else []), uvm_home / "uvm_pkg.sv"]
     dpi_sources = [TEST_DIR / "uvm_hdl_vpi.c", TEST_DIR / "uvm_dpi_adapter.cc", *regex_srcs]
     if config is None:
         cmd = [
@@ -427,7 +463,7 @@ def verilator_run(python, build_dir, uvm_home, extra_env, config=None):
     else:
         env["PYTHONPATH"] = _pythonpath(config, env)
         cwd = config.test_dir
-    # The old Makefile exported this for the macOS loader; harmless on Linux.
+    # Searched by the macOS loader; harmless on Linux.
     env["DYLD_LIBRARY_PATH"] = str(Path(sysconfig.get_paths()["purelib"]) / "svuvm")
 
     proc = _exec([build_dir / "Vtop", *_run_flags(config)], cwd=cwd, env=env, timeout=_sim_timeout())
@@ -506,6 +542,7 @@ def _verilator_hdl_build(python, build_dir, uvm_home):
     regex_flag, regex_srcs = _regex_cpp_parts(uvm_home / "dpi")
     cflags += regex_flag
     includes = [f"+incdir+{uvm_home}", f"+incdir+{Path(sv_file).parent}"]
+    shim = _record_attribute_shim(uvm_home)
 
     # source 列表对齐默认 build：svuvm / UVM pkg / TOP_SV / ldflags；
     # 官方 uvm_dpi.cc 由 adapter 取代（见 _verilator_hdl_sources）。
@@ -514,6 +551,7 @@ def _verilator_hdl_build(python, build_dir, uvm_home):
         *VERILATOR_WARNINGS, *VERILATOR_HDL_FLAGS,
         "-top", "top", "-Mdir", build_dir, "--output-groups", str(jobs),
         *includes,
+        *([shim] if shim else []),
         uvm_home / "uvm_pkg.sv",
         *pre, sv_file, so_file, "-LDFLAGS", hdl_ldflags, TOP_SV,
         *_verilator_hdl_sources(svcmd_tu=svcmd_tu),
@@ -595,6 +633,7 @@ def _cocotb_build(python, build_dir, uvm_home, cocotb_lib_dir, verilator_cpp):
         cflags += " -DUVM_HDL_POLLING"
     regex_flag, regex_srcs = _regex_cpp_parts(uvm_home / "dpi")
     cflags += regex_flag
+    shim = _record_attribute_shim(uvm_home)
     # Keep every cocotb VPI library in the link: the simulator binary resolves
     # these symbols through GPI_USERS at run time instead of via a direct call.
     # -u forces Vtop__Dpi.o out of Vtop__ALL.a even on UVM 1.1, where no C
@@ -614,6 +653,7 @@ def _cocotb_build(python, build_dir, uvm_home, cocotb_lib_dir, verilator_cpp):
         # own directory. Omitting the second one was the cause of CI failure
         # 45630027133; keep it here as well as in _verilator_build/lint.
         f"+incdir+{uvm_home}", f"+incdir+{Path(sv_file).parent}",
+        *([shim] if shim else []),
         uvm_home / "uvm_pkg.sv",
         *pre, sv_file, so_file,
         "-LDFLAGS", cocotb_ldflags,
@@ -897,9 +937,9 @@ def _cocotb_xezim_command(python, build_dir, uvm_home, vpi_lib, libpython,
 
     Reproduces the vendored runner's ``_test_command`` semantics (one VPI
     library, ``--sv2017``, ``-s top``, plusargs from ``_run_flags``) and adds
-    the svuvm/UVM DPI assembly from design section 5.1. ``python`` and
-    ``pygpi_entry`` are kept for signature parity: they configure the
-    environment in :func:`cocotb_run_xezim`, not the command line.
+    the svuvm/UVM DPI assembly. ``python`` and ``pygpi_entry`` are accepted for
+    signature parity: they configure the environment in
+    :func:`cocotb_run_xezim`, not the command line.
     """
     prefix = _xezim_prefix()
     xezim = prefix / "bin" / "xezim"
@@ -984,7 +1024,7 @@ def cocotb_run_xezim(python, build_dir, uvm_home, extra_env, max_time=None) -> t
     if existing:
         parts.append(existing)
     env["PYTHONPATH"] = os.pathsep.join(parts)
-    # U4: GPI_USERS and --dpi-lib must use the SAME libpython. sysconfig and
+    # GPI_USERS and --dpi-lib must use the SAME libpython. sysconfig and
     # cocotb_tools.config point at different interpreters in this environment,
     # so both places go through _libpython() (the sysconfig-derived path).
     env["GPI_USERS"] = f"{libpython};{pygpi_entry}"
@@ -1110,10 +1150,12 @@ def lint(*, python=None, uvm_home=None):
     python = python or sys.executable
     home = Path(uvm_home) if uvm_home else DEFAULT_UVM_HOME
     sv = _svuvm_dir(python) / "python_bridge_pkg.sv"
+    shim = _record_attribute_shim(home)
     cmd = [
         "verilator", "--lint-only", "-top", "top", *LINT_FLAGS,
         f"+incdir+{home}", f"+incdir+{sv.parent}",
         f"-I{home / 'dpi'}", f"-I{ROOT / 'inc'}",
+        *([shim] if shim else []),
         home / "uvm_pkg.sv", sv, TOP_SV,
     ]
     proc = _exec(cmd, cwd=TEST_DIR, timeout=_build_timeout())
