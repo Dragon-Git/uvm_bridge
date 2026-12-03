@@ -169,6 +169,21 @@ package python_bridge_pkg;
             end
         endfunction
 
+        // IEEE 1800 defines process::kill/suspend/resume as functions and
+        // process::await as a task (Mantis 1424). kill and kill_all keep that
+        // function form. suspend/resume are the two control methods Xcelium
+        // rejects inside a function unless it runs with -enable_susres_in_func,
+        // so they are switchable: functions by default, and tasks when
+        // SVUVM_SUSPEND_RESUME_AS_TASK is defined. The suspend/resume wrappers
+        // have no DPI export and no in-tree caller, so either form is
+        // behaviour-neutral.
+`ifdef SVUVM_SUSPEND_RESUME_AS_TASK
+`define PB_SUSRES_DECL task
+`define PB_SUSRES_DECL_END endtask
+`else
+`define PB_SUSRES_DECL function void
+`define PB_SUSRES_DECL_END endfunction
+`endif
         function void kill(string name);
             if (processes.exists(name)) begin
                 processes[name].kill();
@@ -181,17 +196,17 @@ package python_bridge_pkg;
             end
         endtask
 
-        function void suspend(string name);
+        `PB_SUSRES_DECL suspend(string name);
             if (processes.exists(name)) begin
                 processes[name].suspend();
             end
-        endfunction
+        `PB_SUSRES_DECL_END
 
-        function void resume(string name);
+        `PB_SUSRES_DECL resume(string name);
             if (processes.exists(name)) begin
                 processes[name].resume();
             end
-        endfunction
+        `PB_SUSRES_DECL_END
 
         function int get_process_count();
             return processes.size();

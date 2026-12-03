@@ -2,20 +2,35 @@
 
 桥接层与仿真器无关。`python_bridge_pkg.sv` 只使用标准 DPI-C 的 `import` / `export`，`inc/` 下是
 通用的 VPI 与 svdpi 头文件；除 `getenv` 的一处符号冲突处理外（见 Verilator 一节），不针对仿真器
-裁剪功能。三条接入路径的差别仅在于桥接层以何种方式进入构建：Verilator 与 VCS 在编译期纳入，
+裁剪功能。接入方式的差别仅在于桥接层如何进入构建：Verilator / VCS / Xcelium 在编译期纳入，
 xezim 在运行期加载。
 
-| 仿真器 | 完整 API | CI 覆盖 |
-|--------|---------|---------|
-| Verilator | 是 | 每次推送 |
-| xezim | 是 | 每次推送 |
-| VCS | 是 | 无（无 license） |
+| 仿真器 | 完整 API | 覆盖 / 验证边界 |
+|--------|---------|-----------------|
+| Verilator | 是（含 UVM 1.1 实跑） | 每次推送，真实运行 |
+| xezim | 是（含 UVM 1.1 实跑） | 每次推送，真实运行 |
+| VCS | 是（含 UVM 1.1） | **未实跑**：无 license，仅保证代码正确 |
+| Xcelium | 是（含 UVM 1.1） | **未实跑**：无 runner、无 license，仅保证代码正确 |
+
+Verilator 有两条路径：**默认**（官方 `uvm_dpi.cc`，仅对 2020-3.2 完整构建）与 **opt-in 标准 VPI**
+（`--hdl-backend verilator-flat`，版本解耦 adapter + 独立 VPI 后端 TU，可对 1.2 起的所有版本
+实跑，见下文与版本矩阵）。两条路径的命令与边界不同，下文分别说明；本文默认小节给出的是默认
+官方路径。
 
 CI 只覆盖 Verilator 与 xezim 两条路径。VCS 按下文接入，未纳入自动化验证。UVM 版本矩阵见
 [uvm-version-compatibility.md](uvm-version-compatibility.md)。
 
-**三条路径共同的前提是 UVM 1.2 及以上。** 1.0 与 1.1 系列的 DPI 源文件布局早于 1.2，桥接层的
-DPI 适配层无法在其上编译；选用 VCS 内置 UVM 时尤须注意，它的版本通常低于此下限。
+**三条路径现在都支持 UVM 1.1（1.0p1 仍受上游自身缺陷限制）。** UVM 1.1 没有 report DPI，是纯
+SystemVerilog 实现。兼容桥已编入 `_svuvm.so`（无探测、无宏）：它把 Python 的
+`uvm_report/uvm_info/uvm_error` 经 SV export `svuvm_report_dpi` 分派到各版本都存在的
+`uvm_report_info/warning/error/fatal` 全局函数，转进真实 report server。
+`m_uvm_report_dpi` / `int_str_max` 在所有版本都由它提供，而 `push_data` / `walk_level` /
+`uvm_dpi_get_*` 在 1.2+ 由被测 `uvm_svcmd_dpi.c` 的 strong 定义覆盖。三家模拟器共用这同一套
+零配置方案。
+
+VCS/Xcelium 的 1.1 支持只保证接入代码正确；真实运行验证在 Verilator 与 xezim 双路径完成
+（`pytest -m verilator_run` / `-m run`）。UVM 版本矩阵见
+[uvm-version-compatibility.md](uvm-version-compatibility.md)。
 
 ## 公共部分
 
@@ -56,6 +71,13 @@ vcs "${SVUVM_ARGS[@]}" top.sv           # 正确
 
 仓库自身的 `test/*/Makefile` 不受此影响：GNU make 先把 `$(shell ...)` 的结果展开进配方行，再由
 shell 解析整行，此时引号仍按常规规则处理。
+
+### 零配置 compat
+
+`python -m svuvm.config` 的输出恒为上述三 token，没有版本探测 token；compat 已编入 `_svuvm.so`，
+driver 不需要单独的源文件路径。`main()` 不解析参数，命令行上多给的开关一律被忽略，stdout 不变、
+退出码 0。三家模拟器共用这同一条零配置路径；`scripts/vcs_run.py` 与 `scripts/xcelium_run.py`
+已按此拼好命令行（默认 dry-run 打印，加 `--run` 才真正调用）。
 
 ### 测试模块的可见性
 
@@ -133,12 +155,27 @@ Verilator 在 `verilated_dpi.h` 用 `static_assert` 强制检查该返回类型�
 每次 DPI 调用期间再次释放。否则一个 worker 在 export task 里让出调度权时，另一个 worker
 会卡在 `PyGILState_Ensure()` 上，与等待它的主线程形成死锁。
 
-**UVM 源码必须使用带 Verilator 后端的版本。** 上游 UVM 自 2020-3.2 起才提供 Verilator 的 HDL
-后端，更早的版本在 `uvm_hdl.c` 中因缺少后端直接报错。上例取上游 2020-3.2；
-`Dragon-Git/uvm-verilator` fork 在此基础上额外支持更早的版本。`-CFLAGS` 里的 `-DVERILATOR`
-是给这层 UVM DPI 代码用的；桥接层的 SV 包不再按仿真器裁剪功能，与仿真器相关的条件编译只剩
-一处与符号冲突有关的 `ifndef VERILATOR`：`import "DPI-C" function string getenv` 在 Verilator
-下会生成
+**UVM 源码必须使用带 Verilator 后端的版本（仅默认官方路径）。** 上游 UVM 自 2020-3.2 起才提供
+Verilator 的 HDL 后端，更早的版本在 `uvm_hdl.c` 中因缺少后端直接报错。所以上例（默认路径）
+取上游 2020-3.2，`Dragon-Git/uvm-verilator` fork 在此基础上额外支持更早的版本做 lint。
+
+**opt-in 标准 VPI 路径解除了这个版本限制。** 本仓库提供 `--hdl-backend verilator-flat`
+（见 `sim_runner.py` 的 `run` 子命令）：它跳过官方 `uvm_hdl.c`，用自建的
+`test/base_test/uvm_dpi_adapter.cc` adapter（两腿共用）include 被测版本的 `uvm_regex.cc`
+（不再 include `uvm_common.c`），被测 `uvm_svcmd_dpi.c` 作为独立 TU 链接；compat 已在
+`_svuvm.so` 内。svcmd 单独成 TU 还避免了 1.1d 的无参 getter 与恒定头的带参声明在同一 TU
+冲突。6 个 `uvm_hdl_*` 由独立编译单元
+`test/base_test/uvm_hdl_vpi.c` 以**标准 IEEE 1800 VPI** 实现（`vpi_handle_by_name`
+按名命中 + `vpi_get_value`/`vpi_put_value` 读写 + `read-modify-write` 保高位），错误经 weak
+`m_uvm_report_dpi` 汇入真实 report server。这条路径可对 1.2 起的**所有**版本实跑完整
+`base_test`（CI 中为 `pytest -m verilator_run`），无需 UVM 自带 Verilator 后端，也**不加**
+`--public-flat-rw` 全局 flag。`uvm-2017-1.1` 的无 cast 嵌套 stream 曾触发 verilator issue
+#9414，已在 nightly `b90547e6`（commit `ced21b319`）修复，无需补丁即通过。版本矩阵见
+[uvm-version-compatibility.md](uvm-version-compatibility.md)。
+
+`-CFLAGS` 里的 `-DVERILATOR` 是给 UVM DPI 代码用的；桥接层的 SV 包不再按仿真器裁剪功能，
+与仿真器相关的条件编译只剩一处与符号冲突有关的 `ifndef VERILATOR`：
+`import "DPI-C" function string getenv` 在 Verilator 下会生成
 `const char* getenv(const char*)`，与 `<stdlib.h>` 里 libc 的 `char* getenv(const char*)`
 冲突，因此仍在 `` `ifndef VERILATOR `` 下；其他仿真器把它直接链到 libc。
 
@@ -167,47 +204,62 @@ PYTHONPATH=$PWD XEZIM_UVM_DIR=$PWD/uvm-verilator xezim --simulate -s top \
   +UVM_TESTNAME=example_test
 ```
 
-`uvm_dpi_xezim.so` 由 UVM DPI 层的 xezim 变体 `uvm_dpi_xezim.cc` 编得；EDAPack 的 xezim 发布包
-在 `include/` 下提供该文件，以标准 IEEE 1800 VPI 实现 `uvm_hdl_*` 接口。编译命令见
-`test/base_test/sim_runner.py` 的 xezim 分支。此路径可直接使用上游 UVM 源码。
+`uvm_dpi_xezim.so` 与 Verilator 腿共用 `test/base_test/uvm_dpi_adapter.cc` 和
+`test/base_test/uvm_hdl_vpi.c`，polling 条件统一为 `UVM_HDL_POLLING`；不 include
+`uvm_common.c`，`uvm_svcmd_dpi.c` 独立成 extern "C" TU，并补 `-I inc` 作为 1.1 稳定头，因此
+1.1a/1.1d 也可用。编译命令见 `test/base_test/sim_runner.py` 的 xezim 分支。
 
 ## VCS
 
 VCS 在编译期纳入桥接层，与 Verilator 同类，但选项上有一处关键差异：**不要定义 `VERILATOR`**。
 该宏属于 UVM 的 Verilator HDL 后端，VCS 侧不需要它。
 
-**UVM 版本必须显式指定，且不低于 1.2。** `-ntb_opts uvm` 引入的是 VCS 内置的 UVM，版本随 VCS
-发行版本而定，早于桥接层支持的 1.2，不可使用。应显式写出 1.2 及以上的版本，例如
-`-ntb_opts uvm-1.2`；对应 2017 / 2020 版本另有专门选项，具体名称以所用 VCS 的文档为准。支持的
-版本范围见 [uvm-version-compatibility.md](uvm-version-compatibility.md)。若已有独立的 UVM 编译
-流程（自行指定源码树与 include 路径），则沿用原有参数，不再写 `-ntb_opts`。
-
-`-timescale` 供 UVM 的时间单位使用，建议显式给出。
+**UVM 版本应显式指定。** VCS 内置 UVM 的版本随发行版而定，难以保证与矩阵一致，建议显式给出
+源码树。桥接层支持 UVM 1.1（compat 已编入 `_svuvm.so`，并在 Verilator/xezim 双路径实跑过），
+但 1.1 的 VCS 路径**未实跑验证**（无 license），仅保证代码正确。`-CFLAGS` 只有两个 `-I`，没有
+版本宏：
 
 ```bash
 eval "SVUVM_ARGS=($(python -m svuvm.config))"
+vcs -full64 -sverilog -timescale=1ns/1ps \
+  +incdir+"$UVM_SRC" +incdir+"$(dirname "${SVUVM_ARGS[0]}")" \
+  "${SVUVM_ARGS[@]}" "$UVM_SRC/uvm_pkg.sv" top.sv \
+  -CFLAGS "-I$UVM_SRC/dpi -I$PWD/inc"
+```
 
-vcs -full64 -sverilog \
-  -timescale=1ns/1ps \
-  -ntb_opts uvm-1.2 \
-  +incdir+"$(dirname "${SVUVM_ARGS[0]}")" \
-  "${SVUVM_ARGS[@]}" \
-  top.sv
+`scripts/vcs_run.py` 已把上述拼装固化为可复用入口（默认 dry-run，`--run` 才执行），编译后运行：
 
+```bash
 PYTHONPATH=$PWD ./simv +UVM_TESTNAME=example_test
 ```
 
+`-timescale` 供 UVM 的时间单位使用，取值按所用 VCS 与 UVM 版本调整。
+
 说明：
 
-- `-timescale` 与 `-ntb_opts` 的取值应按所用 VCS 与 UVM 版本调整；UVM 低于 1.2 时桥接层不适用。
 - `uvm_hdl_*` 依赖 VPI 访问信号，需要相应的调试访问选项（例如 `-debug_access+all`），否则信号
   级操作不可用。
 - 运行时 `_svuvm.so` 需要找到 libpython。链接参数已由 `-LDFLAGS` 提供；若运行时报找不到
   `libpython`，将 Python 的 `LIBDIR` 加入 `LD_LIBRARY_PATH`。
-- `uvm-verilator` fork 仅为 Verilator 提供后端，对其余仿真器不是必需项，VCS 下用上游 UVM 即可。
+
+## Xcelium
+
+接入方式与 VCS 同类：编译期纳入、不定义 `VERILATOR`、compat 已编入 `_svuvm.so`、无 `-cflags`。
+compat 桥对 Incisive/NCSC 的 scope 拼写 `python_bridge_pkg::` 也做了运行期探测，因此 1.1 的
+report 桥在 Xcelium 上同样有效。`scripts/xcelium_run.py` 固化了命令行拼装（默认 dry-run）。
+**Xcelium 路径未实跑验证**：环境中无 runner、无 license，仅保证代码正确。
+
+Xcelium 默认拒绝在 function 上下文里调用 `process::suspend` / `process::resume`。`process_pool`
+的这两个包装默认声明为 function（IEEE 1800 / Mantis 1424 的标准语义），在 Xcelium 上二选一：
+
+- 编译时加 `-enable_susres_in_func`，让 Xcelium 接受 function 中的 suspend/resume；
+- 或加 `-define SVUVM_SUSPEND_RESUME_AS_TASK`（VCS 写作 `+define+SVUVM_SUSPEND_RESUME_AS_TASK`），
+  把这两个包装声明为 task。
+
+`kill` 与 `kill_all` 保持 function，不受该开关影响。
 
 ## 其他仿真器
 
-Questa 与 Xcelium 暂无单独说明。桥接层未针对它们做任何条件编译，接入方式与 VCS 一致：同一段
-`svuvm.config` 输出、不定义 `VERILATOR`、显式指定 UVM 1.2 及以上版本、按需给出 timescale；
-CI 覆盖情况见开头表格。
+Questa 接入方式与 VCS 一致：同一段 `svuvm.config` 三 token、compat 已编入 `_svuvm.so`、
+不定义 `VERILATOR`、显式指定 UVM 源码树、按需给出 timescale；同样未实跑验证。CI 覆盖情况
+见开头表格。

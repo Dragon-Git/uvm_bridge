@@ -68,8 +68,10 @@ line added to the command you already have.
 All three paths need UVM 1.2 or later: the 1.0 and 1.1 releases predate the DPI source
 layout the adapter is written against. Under VCS you otherwise keep your own UVM setup and
 upstream Accellera UVM as-is - the fork only supplies UVM's Verilator HDL backend. Questa
-and Xcelium need no separate write-up: nothing in the bridge is conditioned out for them, so
-the VCS path applies. CI exercises the Verilator and xezim paths. Per-simulator commands are
+and Xcelium need no separate write-up: the VCS path applies, with one opt-in Xcelium switch
+for `process_pool` suspend/resume (`-enable_susres_in_func`, or define
+`SVUVM_SUSPEND_RESUME_AS_TASK`). CI exercises the Verilator and xezim paths. Per-simulator
+commands are
 in [docs/simulators.md](docs/simulators.md).
 
 Verilator needs a build that includes suspendable DPI exports. Exported tasks may then wait

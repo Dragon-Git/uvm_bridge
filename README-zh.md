@@ -63,8 +63,9 @@ Python 的链接参数——所以接入只需在你现有的命令里加一行�
 
 三条路径都要求 UVM 1.2 及以上：1.0 与 1.1 系列的 DPI 源文件布局早于 1.2，适配层无法在其上编译。
 VCS 下 UVM 用上游 Accellera 版本即可，你现有的 UVM 参数不用动——`uvm-verilator` 那个 fork 只是
-为 Verilator 提供 UVM 的 HDL 后端。Questa 与 Xcelium 没有单独文档：桥接层没有针对它们的条件编译，
-VCS 的接法同样适用。CI 覆盖 Verilator 与 xezim 两条路径。各仿真器的具体命令见
+为 Verilator 提供 UVM 的 HDL 后端。Questa 与 Xcelium 没有单独文档：VCS 的接法同样适用，
+Xcelium 只多一个可选的 `process_pool` suspend/resume 开关（`-enable_susres_in_func`，或定义
+`SVUVM_SUSPEND_RESUME_AS_TASK`）。CI 覆盖 Verilator 与 xezim 两条路径。各仿真器的具体命令见
 [docs/simulators.md](docs/simulators.md)。
 
 Verilator 需要包含 suspendable DPI export 的版本：导出的 task 因而可以等待或延时，

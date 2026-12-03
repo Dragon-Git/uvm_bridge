@@ -78,6 +78,7 @@ build-backend = "scikit_build_core.build"
 markers = [
     "lint: the verilator leg - elaborate only",
     "run: the xezim leg - run the base test",
+    "verilator_run: the verilator leg - run the base test via the standard VPI HDL backend",
     "base_test: per-block results of the two-backend base test",
     "cocotb: per-case results of the cocotb regression",
     "ral: 三个寄存器访问测试（pyral/unicorn/renode），按 backend 参数化重放",
