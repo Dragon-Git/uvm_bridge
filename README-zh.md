@@ -37,18 +37,21 @@ svuvm 是一款硬件验证框架, 通过该框架，用户可以在 Python 中�
 下列版本在 CI 中每次推送都会实际跑一遍；逐版本的失败原因见
 [docs/uvm-version-compatibility.md](docs/uvm-version-compatibility.md)。
 
-| UVM | 完整运行（xezim） | 版本矩阵 lint（Verilator） |
-| --- | --- | --- |
-| 1.2 | 是 | 是 |
-| IEEE 1800.2-2017（0.9、1.0、1.1） | 是 | 是 |
-| IEEE 1800.2-2020（1.0 … 3.2） | 是 | 是 |
-| 1.1a、1.1d | – | 是 |
-| 1.0p1、1.1b、1.1c | – | 否 |
+| UVM | 完整运行（xezim） | 完整运行（Verilator） | 版本矩阵 lint（Verilator） |
+| --- | --- | --- | --- |
+| 1.2 | 是 | 是 | 是 |
+| IEEE 1800.2-2017（0.9、1.0、1.1） | 是 | 是 | 是 |
+| IEEE 1800.2-2020（1.0 … 3.2） | 是 | 是 | 是 |
+| 1.1a、1.1d | 是 | 是 | 是 |
+| 1.1b、1.1c | 是 | 否 | 否 |
+| 1.0p1 | 部分 | 否 | 否 |
 
-版本矩阵里 Verilator 那条腿只做 lint，不构建运行，以便用同一套检查覆盖所有 UVM 版本：上游 UVM
-到 2020-3.2 才提供 Verilator 的 HDL 后端；常规的 Verilator 测试作业会完整构建并运行。1.0p1 缺
-桥接层用到的三个 API，1.1b 和 1.1c 是 UVM 自身的缺陷——三者都在上游，这里不做绕过。1.0 与 1.1
-系列在 xezim 上完全跑不起来：它们的 DPI 源文件布局早于 1.2，而 xezim 的适配层是按 1.2 写的。
+版本矩阵的 lint 腿只做接口比对，不构建运行，以便用同一套检查覆盖所有 UVM 版本。`--hdl-backend
+verilator-flat` 这条路径（标准 IEEE 1800 VPI，`test/base_test/uvm_dpi_adapter.cc` +
+`uvm_hdl_vpi.c`）实际构建并运行其中 12 个；svcmd/regex 的 12 个 DPI 符号改由 `_svuvm.so`
+提供（`src/svuvm/uvm_dpi_svcmd.c`，全部 weak 导出），DUT 不再编译任何 UVM 的 C 源。1.0p1 缺
+桥接层用到的三个 API，在 xezim 上也会停在桥自身的 API 探针；1.1b 和 1.1c 在 Verilator 下因 UVM
+自身的缺陷编译失败，但在 xezim 上可完整运行。三者都是上游限制，这里不做绕过。
 
 ## 仿真器
 

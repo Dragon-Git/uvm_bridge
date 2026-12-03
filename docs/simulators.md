@@ -13,24 +13,23 @@ xezim 在运行期加载。
 | Xcelium | 是（含 UVM 1.1） | **未实跑**：无 runner、无 license，仅保证代码正确 |
 
 Verilator 有两条路径：**默认**（官方 `uvm_dpi.cc`，仅对 2020-3.2 完整构建）与 **opt-in 标准 VPI**
-（`--hdl-backend verilator-flat`，版本解耦 adapter + 独立 VPI 后端 TU，可对 1.2 起的所有版本
-实跑，见下文与版本矩阵）。两条路径的命令与边界不同，下文分别说明；本文默认小节给出的是默认
+（`--hdl-backend verilator-flat`，版本解耦 adapter + 独立 VPI 后端 TU，可对 12 个版本
+实跑——1.1a、1.1d 与 1.2 起的 10 个，见下文与版本矩阵）。两条路径的命令与边界不同，下文分别说明；本文默认小节给出的是默认
 官方路径。
 
-CI 只覆盖 Verilator 与 xezim 两条路径。VCS 按下文接入，未纳入自动化验证。UVM 版本矩阵见
-[uvm-version-compatibility.md](uvm-version-compatibility.md)。
+CI 只覆盖 Verilator 与 xezim 两条路径。VCS / Xcelium / Questa 按下文接入，未纳入自动化验证，
+只保证接入代码正确；真实运行验证在 Verilator 与 xezim 双路径完成（`pytest -m verilator_run` /
+`-m run`）。UVM 版本矩阵见 [uvm-version-compatibility.md](uvm-version-compatibility.md)。
 
-**三条路径现在都支持 UVM 1.1（1.0p1 仍受上游自身缺陷限制）。** UVM 1.1 没有 report DPI，是纯
+**所有接入路径都支持 UVM 1.1（1.0p1 仍受上游自身缺陷限制）。** UVM 1.1 没有 report DPI，是纯
 SystemVerilog 实现。兼容桥已编入 `_svuvm.so`（无探测、无宏）：它把 Python 的
 `uvm_report/uvm_info/uvm_error` 经 SV export `svuvm_report_dpi` 分派到各版本都存在的
 `uvm_report_info/warning/error/fatal` 全局函数，转进真实 report server。
-`m_uvm_report_dpi` / `int_str_max` 在所有版本都由它提供，而 `push_data` / `walk_level` /
-`uvm_dpi_get_*` 在 1.2+ 由被测 `uvm_svcmd_dpi.c` 的 strong 定义覆盖。三家模拟器共用这同一套
-零配置方案。
-
-VCS/Xcelium 的 1.1 支持只保证接入代码正确；真实运行验证在 Verilator 与 xezim 双路径完成
-（`pytest -m verilator_run` / `-m run`）。UVM 版本矩阵见
-[uvm-version-compatibility.md](uvm-version-compatibility.md)。
+`m_uvm_report_dpi` / `int_str_max` 在所有版本都由它提供；`push_data` / `walk_level` 与
+12 个 svcmd/regex DPI 符号（`uvm_dpi_get_*`、`uvm_dpi_*reg*` 及其 A 组 `dpi_*` 名字）也由
+`_svuvm.so` 内建（`src/svuvm/uvm_dpi_svcmd.c`，weak 导出），DUT 不编译上游
+`uvm_svcmd_dpi.c`；若宿主自带 strong 定义（商业仿真器 `-uvm` bundle 或用户树仍链接上游源码），
+链接器按 strong-over-weak 选中宿主。
 
 ## 公共部分
 
@@ -161,17 +160,14 @@ Verilator 的 HDL 后端，更早的版本在 `uvm_hdl.c` 中因缺少后端直�
 
 **opt-in 标准 VPI 路径解除了这个版本限制。** 本仓库提供 `--hdl-backend verilator-flat`
 （见 `sim_runner.py` 的 `run` 子命令）：它跳过官方 `uvm_hdl.c`，用自建的
-`test/base_test/uvm_dpi_adapter.cc` adapter（两腿共用）include 被测版本的 `uvm_regex.cc`
-（不再 include `uvm_common.c`），被测 `uvm_svcmd_dpi.c` 作为独立 TU 链接；compat 已在
-`_svuvm.so` 内。svcmd 单独成 TU 还避免了 1.1d 的无参 getter 与恒定头的带参声明在同一 TU
-冲突。6 个 `uvm_hdl_*` 由独立编译单元
-`test/base_test/uvm_hdl_vpi.c` 以**标准 IEEE 1800 VPI** 实现（`vpi_handle_by_name`
-按名命中 + `vpi_get_value`/`vpi_put_value` 读写 + `read-modify-write` 保高位），错误经 weak
-`m_uvm_report_dpi` 汇入真实 report server。这条路径可对 1.2 起的**所有**版本实跑完整
-`base_test`（CI 中为 `pytest -m verilator_run`），无需 UVM 自带 Verilator 后端，也**不加**
-`--public-flat-rw` 全局 flag。`uvm-2017-1.1` 的无 cast 嵌套 stream 曾触发 verilator issue
-#9414，已在 nightly `b90547e6`（commit `ced21b319`）修复，无需补丁即通过。版本矩阵见
-[uvm-version-compatibility.md](uvm-version-compatibility.md)。
+`test/base_test/uvm_dpi_adapter.cc` adapter（两腿共用）include 被测版本的 `uvm_regex.cc`；
+svcmd 的 12 个 DPI 符号与 compat 都由 `_svuvm.so` 提供（见上文）。6 个 `uvm_hdl_*` 由独立
+编译单元 `test/base_test/uvm_hdl_vpi.c` 以**标准 IEEE 1800 VPI** 实现
+（`vpi_handle_by_name` 按名命中 + `vpi_get_value`/`vpi_put_value` 读写 +
+`read-modify-write` 保高位），错误经 weak `m_uvm_report_dpi` 汇入真实 report server。这条路径
+可对 1.1a 起的 12 个版本实跑完整 `base_test`（CI 中为 `pytest -m verilator_run`），无需 UVM
+自带 Verilator 后端。`uvm-2017-1.1` 的无 cast 嵌套 stream 需 verilator nightly `b90547e6`
+（commit `ced21b319`）或更新版本，见 [uvm-version-compatibility.md](uvm-version-compatibility.md)。
 
 `-CFLAGS` 里的 `-DVERILATOR` 是给 UVM DPI 代码用的；桥接层的 SV 包不再按仿真器裁剪功能，
 与仿真器相关的条件编译只剩一处与符号冲突有关的 `ifndef VERILATOR`：
@@ -206,8 +202,9 @@ PYTHONPATH=$PWD XEZIM_UVM_DIR=$PWD/uvm-verilator xezim --simulate -s top \
 
 `uvm_dpi_xezim.so` 与 Verilator 腿共用 `test/base_test/uvm_dpi_adapter.cc` 和
 `test/base_test/uvm_hdl_vpi.c`，polling 条件统一为 `UVM_HDL_POLLING`；不 include
-`uvm_common.c`，`uvm_svcmd_dpi.c` 独立成 extern "C" TU，并补 `-I inc` 作为 1.1 稳定头，因此
-1.1a/1.1d 也可用。编译命令见 `test/base_test/sim_runner.py` 的 xezim 分支。
+`uvm_common.c`，也不编译 `uvm_svcmd_dpi.c`（12 个 DPI 符号由 `_svuvm.so` 提供），
+并补 `-I inc` 作为 1.1 稳定头，因此 1.1a/1.1b/1.1c/1.1d 也可用。编译命令见
+`test/base_test/sim_runner.py` 的 xezim 分支。
 
 ## VCS
 

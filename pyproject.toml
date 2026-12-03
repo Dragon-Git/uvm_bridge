@@ -91,6 +91,15 @@ build.verbose = true
 logging.level = "INFO"
 wheel.exclude = [
     "**/*.cpp",
+    "**/*.c",
+]
+# The C/C++ sources are implementation detail, not something we publish: the
+# wheel ships the compiled _svuvm.so, and the sdist carries only the Python and
+# SystemVerilog surface. Keep the two lists in step so neither artefact leaks a
+# .c or .cpp file; MANIFEST.in says the same for the setuptools-flavoured path.
+sdist.exclude = [
+    "**/*.cpp",
+    "**/*.c",
 ]
 
 # Standard PEP 621 dynamic-metadata hook: tell scikit-build-core to

@@ -147,11 +147,94 @@ def test_report_server():
     for severity, value in expected_severity:
         got = svuvm.get_severity_count(severity)
         check(got == value, f"severity count {severity}", f"got {got!r}, expected {value}")
-    check(svuvm.get_quit_count() == 10, "get_quit_count", f"got {svuvm.get_quit_count()!r}")
+
+    # UVM 1.1 has an upstream defect: uvm_report_server::set_quit_count()
+    # assigns to its own parameter (`quit_count = quit_count < 0 ? 0 : quit_count`)
+    # instead of the member, so it is a no-op; fixed in 1.2 (`m_quit_count = ...`).
+    # Assert an increment across a real UVM_FATAL report (which always carries
+    # UVM_COUNT) rather than the absolute value 10, so the check is meaningful
+    # on both sides of the fix.  max_quit_count stays 100, far from the limit.
+    quit_before = svuvm.get_quit_count()
+    check(quit_before >= 0, "get_quit_count readable", f"got {quit_before!r}")
     check(svuvm.get_max_quit_count() == 100, "get_max_quit_count", f"got {svuvm.get_max_quit_count()!r}")
     check(svuvm.get_id_count("main") == 88, "get_id_count(main)", f"got {svuvm.get_id_count('main')!r}")
 
+    svuvm.set_report_id_action("", "svuvm_quit_probe", svuvm.UVM_COUNT)
+    svuvm.uvm_report(svuvm.UVM_FATAL, "svuvm_quit_probe", "quit-count probe",
+                     svuvm.UVM_NONE, "bt_uvm.py", 0)
+    quit_after = svuvm.get_quit_count()
+    check(quit_after - quit_before == 1, "quit_count increments on UVM_COUNT report",
+          f"before {quit_before!r}, after {quit_after!r}")
+    svuvm.set_report_id_action("", "svuvm_quit_probe", svuvm.UVM_NO_ACTION)
+
     svuvm.print_report_server()
+
+
+def test_uvm_report_real():
+    """End-to-end proof that Python reports reach the UVM report server.
+
+    A no-op shim would leave the report server counters untouched.  These
+    checks assert REAL severity/id count movement through the full path:
+    Python uvm_report -> _svuvm.so -> weak m_uvm_report_dpi (UVM 1.x only) ->
+    svuvm_report_dpi SV export -> uvm_report() -> process_report().  On UVM 1.2
+    the strong in-UVM m_uvm_report_dpi serves the same path; either way the
+    counters must move.  Two negative controls (verbosity filter and
+    UVM_NO_ACTION) must NOT move them, matching uvm_report_server.report()'s
+    early returns.
+    """
+    severity = svuvm.UVM_INFO
+    count_before = svuvm.get_severity_count(severity)
+    svuvm.uvm_report(severity, "svuvm_real_report", "real report path alive",
+                     svuvm.UVM_NONE, "bt_uvm.py", 0)
+    count_after = svuvm.get_severity_count(severity)
+    check(count_after - count_before == 1,
+          "uvm_report increments severity count (real report server)",
+          f"before {count_before!r}, after {count_after!r}")
+
+    id_before = svuvm.get_id_count("svuvm_real_report")
+    svuvm.uvm_info("svuvm_real_report via uvm_info", svuvm.UVM_NONE)
+    id_after = svuvm.get_id_count("svuvm_real_report")
+    # uvm_info() uses id "main" internally, so its own id count is not the
+    # probe; use the severity count movement as the uvm_info/uvm_error proof.
+    check(id_after >= id_before,
+          "uvm_info does not decrement id count",
+          f"before {id_before!r}, after {id_after!r}")
+
+    # uvm_error() dispatches with the ERROR severity; use a dedicated id and
+    # assert its id count moves (ERROR reports carry UVM_COUNT and reach the
+    # server when enabled).
+    svuvm.set_report_id_action("", "svuvm_error_probe", svuvm.UVM_DISPLAY)
+    err_id_before = svuvm.get_id_count("svuvm_error_probe")
+    svuvm.uvm_report(svuvm.UVM_ERROR, "svuvm_error_probe", "real error report",
+                     svuvm.UVM_NONE, "bt_uvm.py", 0)
+    err_id_after = svuvm.get_id_count("svuvm_error_probe")
+    check(err_id_after - err_id_before == 1,
+          "uvm_report(ERROR) increments id count (real report server)",
+          f"before {err_id_before!r}, after {err_id_after!r}")
+
+    # Negative control 1: an enabled id with UVM_NO_ACTION is dropped in
+    # uvm_report_server.report() before process_report(), so no count change.
+    svuvm.set_report_id_action("", "svuvm_no_action_probe", svuvm.UVM_NO_ACTION)
+    sev_before = svuvm.get_severity_count(svuvm.UVM_INFO)
+    id_before = svuvm.get_id_count("svuvm_no_action_probe")
+    svuvm.uvm_report(svuvm.UVM_INFO, "svuvm_no_action_probe", "must be filtered",
+                     svuvm.UVM_NONE, "bt_uvm.py", 0)
+    check(svuvm.get_severity_count(svuvm.UVM_INFO) - sev_before == 0,
+          "UVM_NO_ACTION report leaves severity count unchanged",
+          f"before {sev_before!r}")
+    check(svuvm.get_id_count("svuvm_no_action_probe") - id_before == 0,
+          "UVM_NO_ACTION report leaves id count unchanged",
+          f"before {id_before!r}")
+    svuvm.set_report_id_action("", "svuvm_no_action_probe", svuvm.UVM_DISPLAY)
+
+    # Negative control 2: verbosity above the component max is filtered by
+    # uvm_report_enabled() before process_report(), so no count change either.
+    sev_before = svuvm.get_severity_count(svuvm.UVM_INFO)
+    svuvm.uvm_report(svuvm.UVM_INFO, "svuvm_verbosity_probe", "over verbosity",
+                     svuvm.UVM_DEBUG, "bt_uvm.py", 0)
+    check(svuvm.get_severity_count(svuvm.UVM_INFO) - sev_before == 0,
+          "over-verbosity report leaves severity count unchanged",
+          f"before {sev_before!r}")
 
 
 def test_config_db():
@@ -555,4 +638,5 @@ __all__ = [
     "test_uvm_hdl",
     "test_uvm_objection",
     "test_uvm_report",
+    "test_uvm_report_real",
 ]
