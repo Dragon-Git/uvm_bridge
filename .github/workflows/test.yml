@@ -272,6 +272,43 @@ jobs:
     - name: Lint the bridge against every supported UVM
       run: pytest -n auto -m lint -v test/uvm_compat
 
+  # The verilator backend builds and RUNS the base test against every supported
+  # UVM version through the version-decoupled adapter, same as the xezim leg.
+  # Its own job and marker: the `-m lint` job above has no need for the full
+  # base-test build, and this job needs no xezim artifact.
+  # Each version builds a ~48 MiB Vtop in its own build dir, so the matrix is
+  # parallel across versions and serial inside one: NPROC=1 below pins every
+  # build to one compiler job, and `-n auto` gives one worker per vCPU (4 on a
+  # standard runner), exactly filling the machine. Raising NPROC would multiply
+  # the two levels and oversubscribe it.
+  uvm-compat-verilator-run:
+    runs-on: ubuntu-24.04
+    env:
+      NPROC: "1"
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.12"
+        cache: pip
+
+    - name: Install Python dependencies
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install . --group test -q
+
+    - name: Set up Verilator
+      uses: ktbarrett/setup-verilator@dev
+      with:
+        version: 'nightly'
+
+    - name: Run the base test against every supported UVM (verilator)
+      run: pytest -n auto -m verilator_run -v test/uvm_compat
+
   # The same table, run instead of linted, against the xezim build.
   uvm-compat-xezim:
     needs: xezim-build-linux-x64

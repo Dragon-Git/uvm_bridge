@@ -169,11 +169,14 @@ package python_bridge_pkg;
             end
         endfunction
 
-        function void kill(string name);
+        // Declared as tasks, not functions: Xcelium rejects process control
+        // calls from a function context. These wrappers have no DPI export and
+        // no in-tree caller, so the signature stays local to this package.
+        task kill(string name);
             if (processes.exists(name)) begin
                 processes[name].kill();
             end
-        endfunction
+        endtask
 
         task await(string name);
             if (processes.exists(name)) begin
@@ -181,27 +184,27 @@ package python_bridge_pkg;
             end
         endtask
 
-        function void suspend(string name);
+        task suspend(string name);
             if (processes.exists(name)) begin
                 processes[name].suspend();
             end
-        endfunction
+        endtask
 
-        function void resume(string name);
+        task resume(string name);
             if (processes.exists(name)) begin
                 processes[name].resume();
             end
-        endfunction
+        endtask
 
         function int get_process_count();
             return processes.size();
         endfunction  
 
-        function void kill_all();
+        task kill_all();
             foreach (processes[name]) begin
                 processes[name].kill();
             end
-        endfunction
+        endtask
 
         function void clear();
             processes.delete();
