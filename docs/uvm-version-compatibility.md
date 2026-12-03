@@ -12,14 +12,14 @@
 
 - **xezim**（`pytest -m run`）：解释执行，跑完整的 `base_test`（`test/base_test`）。
 - **verilator lint**（`pytest -m lint`）：只做精化（`test/base_test/sim_runner.py` 调用 `verilator --lint-only`），不构建，用同一套检查覆盖全部 15 个版本。
-- **verilator run**（`pytest -m verilator_run`）：用标准 IEEE 1800 VPI 后端（`uvm_hdl_vpi.c` 独立 TU）+ 两腿共用的 `test/base_test/uvm_dpi_adapter.cc` adapter 实际构建并跑完整 `base_test`，覆盖 12 个版本（1.1a、1.1d 与 1.2 起的 10 个），见 §3.3。
+- **verilator run**（`pytest -m verilator_run`）：用标准 IEEE 1800 VPI 后端（`uvm_hdl_vpi.c` 独立 TU）+ 两腿共用的 `test/base_test/uvm_dpi_adapter.cc` adapter 实际构建并跑完整 `base_test`，覆盖 14 个版本（1.1a、1.1b、1.1c、1.1d 与 1.2 起的 10 个），见 §3.3。
 
 | UVM | xezim（运行） | verilator（lint） | verilator（运行） |
 |-----|--------------|------------------|------------------|
-| `uvm-1.0p1` | ✗ 编译通过，运行停在第 6 项（§3.2） | ✗ 缺 1 个 API、3 处改名（§3.2） | — |
+| `uvm-1.0p1` | 部分：运行到第 7 项 `config_db`，objection 负计数（§3.2） | ✓ | — 不在矩阵内；手工跑为 37 PASS / 38 FAIL（§3.2） |
 | `uvm-1.1a` | ✓ | ✓ | ✓（无条件 compat 桥） |
-| `uvm-1.1b` | ✓ | ✗ UVM 自身缺陷（§3.1） | — |
-| `uvm-1.1c` | ✓ | ✗ 同上 | — |
+| `uvm-1.1b` | ✓ | ✓（预包含 shim，§3.1） | ✓ |
+| `uvm-1.1c` | ✓ | ✓（同上） | ✓ |
 | `uvm-1.1d` | ✓ | ✓ | ✓（无条件 compat 桥） |
 | `uvm-1.2` | ✓ | ✓ | ✓ |
 | `uvm-2017-0.9` | ✓ | ✓ | ✓ |
@@ -32,10 +32,13 @@
 | `uvm-2020-3.1` | ✓ | ✓ | ✓ |
 | `uvm-2020-3.2` | ✓ | ✓ | ✓ |
 
+1.1b / 1.1c 另需 `inc/uvm_record_attribute_compat.svh` 补上缺失的 `` `uvm_record_attribute ``
+（§3.1）。
+
 compat 桥已编入 `_svuvm.so`（无探测、无宏），提供 1.0/1.1 缺少的 4 个 C 符号
-（`m_uvm_report_dpi` / `int_str_max` / `push_data` / `walk_level`）；另有 12 个 svcmd/regex
-DPI 符号由 `src/svuvm/uvm_dpi_svcmd.c` 提供、全部 weak 导出。DUT 因此**不编译被测版本的
-`src/dpi/uvm_svcmd_dpi.c`**：A 组（1.0p1 / 1.1a / 1.1b）的 `dpi_get_next_arg_c` /
+（`m_uvm_report_dpi` / `int_str_max` / `push_data` / `walk_level`）；另有 12 个
+svcmd/regex DPI 符号由 `src/svuvm/uvm_dpi_svcmd.c` 提供、全部 weak 导出。DUT 因此**不编译被测
+版本的 `src/dpi/uvm_svcmd_dpi.c`**：A 组（1.0p1 / 1.1a / 1.1b）的 `dpi_get_next_arg_c` /
 `dpi_get_tool_name_c` / `dpi_get_tool_version_c` / `dpi_regcomp` / `dpi_regexec` / `dpi_regfree`
 与 B/C 组（1.1c 及以后）的 `uvm_dpi_*` 同名导出都由 .so 提供。实现先以 `dlsym(RTLD_DEFAULT)` +
 `dladdr` 判自身，再走 `dl_iterate_phdr` 两阶段探测（回调只收集路径，回调内 `dlopen` 会在 glibc
@@ -109,7 +112,8 @@ hopper 单例由 `run_test()` 的 fork 在 `build_phase` 之前创建，因此�
 `endif
 ```
 
-两个都是**否定判断**（定义了 `UVM_VERSION_1_0` / `_1_1` / `_1_2` 即在 2017 之前……）。正向判断不可行：`UVM_POST_VERSION_1_1` 在 2020-1.0 与 2020-1.1 里未定义。
+两者都是**否定判断**：`UVM_VERSION_1_0` / `_1_1` / `_1_2` 定义了即表示版本早于 2017。
+正向判断在这里不可用——`UVM_POST_VERSION_1_1` 在 2020-1.0 与 2020-1.1 里没有定义。
 
 ## 3. 上游 UVM 的版本差异
 
@@ -124,21 +128,27 @@ UVM 1.1 的 `uvm_report_server::set_quit_count()` 写成了
 动作的 `uvm_report(UVM_FATAL, ...)` 验证 `get_quit_count()` 在报告前后 +1，而不再断言绝对值。
 该断言在 1.1 与 1.2 两侧都成立。
 
-### 3.1 UVM 1.1b / 1.1c：自身的 redaction 宏无兜底
+### 3.1 UVM 1.1b / 1.1c：redaction 宏无兜底（已用预包含 shim 补齐）
 
-这两个版本的 `` `uvm_record_attribute `` 只在 `` `ifdef QUESTA `` 下定义，没有 `` `else ``，而它们自己的 `tlm2/uvm_tlm2_generic_payload.svh` 无条件使用（经 `` `uvm_record_field `` 展开）。在任何非 Questa 工具下都会产生 50 个语法错误。1.1d 补上了 `` `elsif VCS `` / `` `elsif INCA `` / `` `else ``（空定义），因此可用。
+这两个版本的 `` `uvm_record_attribute `` 只在 `` `ifdef QUESTA `` 下定义，没有 `` `else ``，而它们自己的 `tlm2/uvm_tlm2_generic_payload.svh` 无条件使用（经 `` `uvm_record_field `` 展开）。在任何非 Questa 工具下都会产生 50 个语法错误。1.1d 补上了 `` `elsif VCS `` / `` `elsif INCA `` / `` `else ``（空定义），因此自带兜底。
 
-### 3.2 UVM 1.0p1：4 处 API 差异
+桥接层不改上游源码，而是在编译期前置一个 shim：`inc/uvm_record_attribute_compat.svh` 在 QUESTA / VCS / INCA 均未定义时给出空宏，`sim_runner._record_attribute_shim()` 只在「`tlm2/uvm_tlm2_generic_payload.svh` 实际展开该宏」且「`uvm_object_defines.svh` 还没有 `` `ifndef uvm_record_attribute `` 守卫」的版本（即 1.1b / 1.1c）把它作为第一个源文件传给 Verilator，宏因此在 `uvm_object_defines.svh` 展开前就已可见。
 
-| 桥接调用 | 1.0p1 |
-|---------|-------|
-| `uvm_reg::get_mirrored_value` | 叫 `get()`（2 处） |
-| `uvm_reg_field::get_mirrored_value` | 叫 `get()` |
-| `uvm_domain::m_get_transitive_children` | **不存在**，该版本也没有别的 phase 遍历接口 |
+1.1d / 1.2 不注入：它们已有 `else` 分支，1.2 还会经 `uvm_recorder::record_generic` 真正记录；覆盖空宏会把这条路径静默关掉。shim 只对 1.1b / 1.1c 生效，lint 与 run 两条 leg 均记为通过（各 54 项）。
 
-前三处是改名，未加守卫（改它们不会让该格通过）。最后一个是真缺口：`get_current_phase_name` 依赖遍历 domain 的相位，而 1.0p1 的 `uvm_domain` 只有 `add()`、`schedule` 与 `get_domains()`，没有等价物，因此 1.0p1 未能通过 verilator lint。
+### 3.2 UVM 1.0p1：4 处 API 差异（已用 `UVM_VERSION_1_0` 补齐）
 
-xezim 的解析更宽松，1.0p1 能编译通过，但运行到第 6 个用例 `svuvm_error_probe` 即停住（`PASS=6`，无失败标记），因此 xezim 列记为 partial 而非 pass。用 `SVUVM_INJECT_SVCMD_DPI=1` 恢复旧的 C 源码注入方式对照跑，停在同一位置，说明这是 1.0p1 与桥的既有兼容问题，与 DPI 符号来源无关。
+| 桥接调用 | 1.0p1 | 处理 |
+|---------|-------|------|
+| `uvm_reg::get_mirrored_value` | 叫 `get()`（2 处） | `ifdef UVM_VERSION_1_0` 走 `get()` |
+| `uvm_reg_field::get_mirrored_value` | 叫 `get()` | 同上 |
+| `uvm_domain::m_get_transitive_children` | **不存在**，也没有等价的相位遍历接口 | 1.0 分支按固定 phase 名走 `find_by_name()`，用 `get_state() == UVM_PHASE_EXECUTING` 定位 |
+
+`UVM_VERSION_1_0` 是该版本 `macros/uvm_version_defines.svh` 独有的宏（1.1+ 定义 `UVM_VERSION_1_1` / `UVM_VERSION_1_2`，不定义它），桥文件开头已经 include `uvm_macros.svh`，因此宏可见。补齐后 1.0p1 的 verilator lint 为 0 error。
+
+xezim 上的失败不在编译期，而在运行期第 7 个用例 `config_db`：1.0p1 的 `uvm_objection::m_drop` 把 drop 推入 `m_scheduled_list` 延迟执行，延迟 drop 在后续用例被集中释放，向 `uvm_top` 传播时命中 `OBJTN_ZERO` 守卫，报 `UVM_FATAL ... attempted to drop objection 'configure' count below zero`，前 6 项 PASS。这是 1.0p1 objection 语义与桥的 phase 驱动方式不匹配，与 DPI 符号来源无关；用 `SVUVM_INJECT_SVCMD_DPI=1` 恢复旧的 C 源码注入方式对照跑，停在同一位置。因此 xezim 列仍记为 partial。
+
+verilator run 能构建（约 50 秒），但只跑出 37 项 PASS、38 项失败、42 项跳过：`config_db` 的 int/real/string 往返、`vpi_handle_by_name`、`get_current_phase_name`、子组件枚举全部返回默认值，objection 也出现同样的 `below zero`。失败面覆盖绝大多数 API，说明 1.0p1 的 SV 运行时接口与桥的期望整体错位，不是单点可补；该格因此保持 fail。
 
 ### 3.3 verilator：官方 DPI 后端缺失，本仓库自建标准 VPI adapter
 
@@ -172,7 +182,7 @@ opt-in 路径用标准 IEEE 1800 VPI 实现 HDL 后门（nightly `b90547e6` 下�
   `uvm_hdl_max_width()` 查参失败回退 1024。错误经 weak `m_uvm_report_dpi` 汇入真实 report
   server。写访存走 `vpi_put_value`，不需要 `--public-flat-rw`。
 
-于是 verilator run 覆盖 12 个版本：1.1a、1.1d 与 1.2 起的 10 个。`uvm-2017-1.1` 的 `do_bus_access` 用了
+于是 verilator run 覆盖 14 个版本：1.1a–1.1d 与 1.2 起的 10 个。`uvm-2017-1.1` 的 `do_bus_access` 用了
 无 cast 的嵌套 stream，旧版 verilator 会生成非法 C++（`VlQueue<unsigned char>` → `IData`，
 issue #9414）；上游已在 commit `ced21b319` 修复，含该修复的 nightly（`b90547e6` 起）下无需源码补丁
 即通过。lint 仍作为全 15 版本的接口比对保留。

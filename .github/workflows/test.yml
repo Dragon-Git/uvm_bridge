@@ -192,9 +192,9 @@ jobs:
   # covers all of its cells, and the binaries are not interchangeable anyway.
   #
   # Release assets, for when a release is new enough instead of main:
-  #   ubuntu-24.04      xezim-manylinux_2_34_x86_64-0.11.1.tar.gz
-  #   ubuntu-24.04-arm   xezim-manylinux_2_34_aarch64-0.11.1.tar.gz
-  #   macos-26           xezim-macos-arm64-0.11.1.tar.gz
+  #   ubuntu-24.04      xezim-manylinux_2_34_x86_64-0.11.7.tar.gz
+  #   ubuntu-24.04-arm   xezim-manylinux_2_34_aarch64-0.11.7.tar.gz
+  #   macos-26           xezim-macos-arm64-0.11.7.tar.gz
   xezim-build-linux-x64:
     name: xezim build (ubuntu-24.04)
     uses: ./.github/workflows/xezim-build.yml

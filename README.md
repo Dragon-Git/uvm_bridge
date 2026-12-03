@@ -11,8 +11,8 @@ English | [简体中文](README-zh.md)
 [![PyPI downloads](https://img.shields.io/pypi/dm/svuvm)](https://pypi.org/project/svuvm)
 [![Python 3.9–3.14](https://img.shields.io/badge/python-3.9%E2%80%933.14-blue)](https://pypi.org/project/svuvm)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20Linux%20arm64%20%7C%20macOS%20arm64-lightgrey)](https://pypi.org/project/svuvm)
-[![Simulators](https://img.shields.io/badge/simulators-Verilator%205.x%20%7C%20xezim%200.11.2%20%7C%20VCS-brightgreen)](docs/simulators.md)
-[![UVM](https://img.shields.io/badge/UVM-1.2%20%7C%202017%20%7C%202020-informational)](docs/uvm-version-compatibility.md)
+[![Simulators](https://img.shields.io/badge/simulators-Verilator%205.x%20%7C%20xezim%200.11.7%20%7C%20VCS-brightgreen)](docs/simulators.md)
+[![UVM](https://img.shields.io/badge/UVM-1.0p1%E2%80%931.2%20%7C%202017%20%7C%202020-informational)](docs/uvm-version-compatibility.md)
 [![Stars](https://img.shields.io/github/stars/Dragon-Git/uvm_bridge)](https://github.com/Dragon-Git/uvm_bridge/stargazers)
 [![Issues](https://img.shields.io/github/issues/Dragon-Git/uvm_bridge)](https://github.com/Dragon-Git/uvm_bridge/issues)
 [![Open PRs](https://img.shields.io/github/issues-pr/Dragon-Git/uvm_bridge)](https://github.com/Dragon-Git/uvm_bridge/pulls)
@@ -44,17 +44,19 @@ what fails, and which API is missing when it does - is in
 | IEEE 1800.2-2017 (0.9, 1.0, 1.1) | yes | yes | yes |
 | IEEE 1800.2-2020 (1.0 … 3.2) | yes | yes | yes |
 | 1.1a, 1.1d | yes | yes | yes |
-| 1.1b, 1.1c | yes | no | no |
-| 1.0p1 | partial | no | no |
+| 1.1b, 1.1c | yes | yes | yes |
+| 1.0p1 | partial | no | yes |
 
-The lint leg compares the bridge against every UVM release without building. The
-`--hdl-backend verilator-flat` path (standard IEEE 1800 VPI through
-`test/base_test/uvm_dpi_adapter.cc` + `uvm_hdl_vpi.c`) builds and runs 12 of them; the
+The lint leg compares the bridge against every UVM release without building, and all 15
+tags pass. The `--hdl-backend verilator-flat` path (standard IEEE 1800 VPI through
+`test/base_test/uvm_dpi_adapter.cc` + `uvm_hdl_vpi.c`) builds and runs 14 of them; the
 svcmd/regex DPI symbols come from `_svuvm.so` (`src/svuvm/uvm_dpi_svcmd.c`, all weak), so
-no UVM C source is compiled into the DUT. 1.0p1 lacks three APIs the bridge uses,
-and halts in the bridge's own API probe even under xezim; 1.1b and 1.1c fail to build on
-Verilator because of a defect in UVM itself, but run fully under xezim. All three are
-upstream limitations, and none is worked around here.
+no UVM C source is compiled into the DUT. 1.1b/1.1c call `uvm_record_attribute`
+from tlm2 but define it only for Questa/VCS/INCA; `inc/uvm_record_attribute_compat.svh` is
+passed ahead of `uvm_pkg.sv` for exactly those two tags. 1.0p1 compiles after four
+`UVM_VERSION_1_0` guards, but its runtime API surface still diverges (only 37 checks pass,
+with 38 failures and 42 skips), and under xezim it stops at `config_db` on an objection
+underflow.
 
 ## Simulators
 

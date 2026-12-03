@@ -421,12 +421,33 @@ package python_bridge_pkg;
     function automatic string get_current_phase_name();
         uvm_domain dom = uvm_domain::get_common_domain();
         uvm_phase phs[$];
+`ifdef UVM_VERSION_1_0
+        // 1.0p1 has no uvm_phase::m_get_transitive_children(), so the phase
+        // graph cannot be walked. Probe the standard common-domain phase names
+        // instead and report the first one that is currently executing.
+        string names[] = '{
+            "build", "connect", "end_of_elaboration", "start_of_simulation",
+            "pre_reset", "reset", "post_reset",
+            "pre_configure", "configure", "post_configure",
+            "pre_main", "main", "post_main",
+            "pre_shutdown", "shutdown", "post_shutdown",
+            "extract", "check", "report", "final"
+        };
+        uvm_phase ph;
+        foreach (names[i]) begin
+            ph = dom.find_by_name(names[i], 0);
+            if (ph != null && ph.get_state() == UVM_PHASE_EXECUTING) begin
+                return names[i];
+            end
+        end
+`else
         dom.m_get_transitive_children(phs);
         foreach (phs[i]) begin
             if (phs[i].get_state() == UVM_PHASE_EXECUTING) begin
                 return phs[i].get_name();
             end
         end
+`endif
         return "";
     endfunction
 
@@ -1441,7 +1462,13 @@ package python_bridge_pkg;
         uvm_reg rg = reg_operator::inst.get_reg(name);
         uvm_status_e status;
         rg.mirror(status, check ? UVM_CHECK : UVM_NO_CHECK);
+`ifdef UVM_VERSION_1_0
+        // get_mirrored_value() arrives with 1.1a; on 1.0p1 the legacy get()
+        // returns the same desired/mirrored value.
+        data = rg.get();
+`else
         data = rg.get_mirrored_value();
+`endif
     endtask
 
     function automatic void set_top_reg_block_by_path(string block_path);
@@ -1462,7 +1489,11 @@ package python_bridge_pkg;
 
     function automatic int get_reg_mirrored_value(string name);
         uvm_reg rg = reg_operator::inst.get_reg(name);
+`ifdef UVM_VERSION_1_0
+        return rg.get();
+`else
         return rg.get_mirrored_value();
+`endif
     endfunction
 
     function automatic int get_reg_desired_value(string name);
@@ -1577,7 +1608,11 @@ package python_bridge_pkg;
         uvm_reg rg = reg_operator::inst.get_reg(reg_name);
         uvm_reg_field f = rg.get_field_by_name(field_name);
         if (f == null) return 0;
+`ifdef UVM_VERSION_1_0
+        return f.get();
+`else
         return f.get_mirrored_value();
+`endif
     endfunction
 
     function automatic void write_field_by_name(string reg_name, string field_name, int data);
