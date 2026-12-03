@@ -2,7 +2,7 @@
 
 `src/svuvm/python_bridge_pkg.sv` 对各 UVM 发行版的适配情况与版本差异。
 
-测试于 2026-12-01，xezim 0.11.7、Verilator nightly `b90547e6d5ac`。UVM 源码取自
+测试于 2026-12-03，xezim 0.11.7、Verilator nightly `b90547e6d5ac`。UVM 源码取自
 `chipsalliance/uvm-verilator` 的 tag。表格的期望值以 `test/uvm_compat/test_compat.py` 为准，每次
 推送由 CI 逐版本校验。
 
@@ -12,14 +12,14 @@
 
 - **xezim**（`pytest -m run`）：解释执行，跑完整的 `base_test`（`test/base_test`）。
 - **verilator lint**（`pytest -m lint`）：只做精化（`test/base_test/sim_runner.py` 调用 `verilator --lint-only`），不构建，用同一套检查覆盖全部 15 个版本。
-- **verilator run**（`pytest -m verilator_run`）：用标准 IEEE 1800 VPI 后端（`uvm_hdl_vpi.c` 独立 TU）+ 两腿共用的 `test/base_test/uvm_dpi_adapter.cc` adapter 实际构建并跑完整 `base_test`，覆盖 1.2 起的 10 个版本，见 §3.3。
+- **verilator run**（`pytest -m verilator_run`）：用标准 IEEE 1800 VPI 后端（`uvm_hdl_vpi.c` 独立 TU）+ 两腿共用的 `test/base_test/uvm_dpi_adapter.cc` adapter 实际构建并跑完整 `base_test`，覆盖 12 个版本（1.1a、1.1d 与 1.2 起的 10 个），见 §3.3。
 
 | UVM | xezim（运行） | verilator（lint） | verilator（运行） |
 |-----|--------------|------------------|------------------|
-| `uvm-1.0p1` | — | ✗ 缺 1 个 API、3 处改名（§3.2） | — |
+| `uvm-1.0p1` | ✗ 编译通过，运行停在第 6 项（§3.2） | ✗ 缺 1 个 API、3 处改名（§3.2） | — |
 | `uvm-1.1a` | ✓ | ✓ | ✓（无条件 compat 桥） |
-| `uvm-1.1b` | — | ✗ UVM 自身缺陷（§3.1） | — |
-| `uvm-1.1c` | — | ✗ 同上 | — |
+| `uvm-1.1b` | ✓ | ✗ UVM 自身缺陷（§3.1） | — |
+| `uvm-1.1c` | ✓ | ✗ 同上 | — |
 | `uvm-1.1d` | ✓ | ✓ | ✓（无条件 compat 桥） |
 | `uvm-1.2` | ✓ | ✓ | ✓ |
 | `uvm-2017-0.9` | ✓ | ✓ | ✓ |
@@ -32,26 +32,30 @@
 | `uvm-2020-3.1` | ✓ | ✓ | ✓ |
 | `uvm-2020-3.2` | ✓ | ✓ | ✓ |
 
-两条 run 腿的 1.1a / 1.1d 均通过：两腿共用 `test/base_test/uvm_dpi_adapter.cc` 与
-`test/base_test/uvm_hdl_vpi.c`——保留标准 VPI 后门，不 include
-`uvm_common.c`，`uvm_svcmd_dpi.c` 独立成 extern "C" TU，并补 `-I inc` 作为 1.1 稳定头。
-compat 桥已编入 `_svuvm.so`（无探测、无宏），提供 1.2 专属的 7 个 C 符号。UVM 1.1 没有 report
-DPI，compat 桥把 Python 报告经 SV export `svuvm_report_dpi` 按 severity 分派到各版本都存在的
-`uvm_report_info/warning/error/fatal`，转进真实 report server，经 `uvm_root` → `process_report()`，
-因此 severity/id/quit 计数都是真的（回归测试 `test_uvm_report_real` 验证报告前后计数增量，以
-NO_ACTION / verbosity 过滤作负控）。1.2+ 下 `push_data` / `walk_level` / `uvm_dpi_get_*` 由被测
-`uvm_svcmd_dpi.c` 的 strong 定义覆盖；`m_uvm_report_dpi` / `int_str_max` 因 adapter 不 include
-`uvm_common.c` 而继续由 compat 桥提供。1.0p1 / 1.1b / 1.1c 仍失败，原因见 §3.1 / §3.2。
+compat 桥已编入 `_svuvm.so`（无探测、无宏），提供 1.0/1.1 缺少的 4 个 C 符号
+（`m_uvm_report_dpi` / `int_str_max` / `push_data` / `walk_level`）；另有 12 个 svcmd/regex
+DPI 符号由 `src/svuvm/uvm_dpi_svcmd.c` 提供、全部 weak 导出。DUT 因此**不编译被测版本的
+`src/dpi/uvm_svcmd_dpi.c`**：A 组（1.0p1 / 1.1a / 1.1b）的 `dpi_get_next_arg_c` /
+`dpi_get_tool_name_c` / `dpi_get_tool_version_c` / `dpi_regcomp` / `dpi_regexec` / `dpi_regfree`
+与 B/C 组（1.1c 及以后）的 `uvm_dpi_*` 同名导出都由 .so 提供。实现先以 `dlsym(RTLD_DEFAULT)` +
+`dladdr` 判自身，再走 `dl_iterate_phdr` 两阶段探测（回调只收集路径，回调内 `dlopen` 会在 glibc
+加载器锁上死锁），最后才自实现；参数源 VPI argv 优先、`/proc/self/cmdline` 兜底，`-f` 后继用
+`fopen` 试探区分文件名与 VPI 已展开子数组，并保留子数组首元素。宿主自带 strong 定义时——商业
+仿真器的 `-uvm` bundle，或仍链接上游 C 源的用户树——链接器按 strong-over-weak 选中宿主。
 
-`uvm-2017-1.1` 的 `do_bus_access` 用了无 cast 的嵌套 stream，旧版 verilator nightly 会把它错误
-生成成非法 C++（`VlQueue<unsigned char>` → `IData`，issue #9414）。上游已在 commit `ced21b319`
-修复（2026-12-01），含该修复的 nightly（`b90547e6` 起）下该版本无需任何源码补丁即通过 verilator-run。
+UVM 1.1 没有 report DPI，compat 桥把 Python 报告经 SV export `svuvm_report_dpi` 按 severity
+分派到各版本都存在的 `uvm_report_info/warning/error/fatal`，转进真实 report server，经
+`uvm_root` → `process_report()`，因此 severity/id/quit 计数都是真的（回归测试
+`test_uvm_report_real` 验证报告前后计数增量，以 NO_ACTION / verbosity 过滤作负控）。
+`m_uvm_report_dpi` / `int_str_max` 因 adapter 不 include `uvm_common.c` 而继续由 compat 桥提供；
+adapter 内用 `#define` 把它们重定向到 `uvm_dpi_rt.h` 的运行时 shim，不与 .so 形成链接期循环依赖。
 
 判定标准是仿真进程退出码为 0 且日志出现 `所有新增API测试完成`。日志中的 `UVM_FATAL: 10` / `UVM_ERROR: 20` 是 `base_test` 自身 API 测试的固定计数（含 `UVM_FATAL TEST SUCCESS!` 与 `set_severity_count` 用例），逐版本一致，不是失败。
 
 ## 2. 桥接层的版本适配
 
-三组条件编译，各自用一个上游宏开关，未引入自定义宏。
+三组条件编译各自只判上游宏；`PB_UVM_PRE_1_2` / `PB_UVM_PRE_2017` 是由它们派生的区间宏（§2.3），
+全文只在一处定义。
 
 ### 2.1 drain time：`UVM_VERSION_POST_2020_1_1`
 
@@ -132,7 +136,9 @@ UVM 1.1 的 `uvm_report_server::set_quit_count()` 写成了
 | `uvm_reg_field::get_mirrored_value` | 叫 `get()` |
 | `uvm_domain::m_get_transitive_children` | **不存在**，该版本也没有别的 phase 遍历接口 |
 
-前三处是改名，未加守卫（改它们不会让该格通过）。最后一个是真缺口：`get_current_phase_name` 依赖遍历 domain 的相位，而 1.0p1 的 `uvm_domain` 只有 `add()`、`schedule` 与 `get_domains()`，没有等价物，因此 1.0p1 未能通过 lint。
+前三处是改名，未加守卫（改它们不会让该格通过）。最后一个是真缺口：`get_current_phase_name` 依赖遍历 domain 的相位，而 1.0p1 的 `uvm_domain` 只有 `add()`、`schedule` 与 `get_domains()`，没有等价物，因此 1.0p1 未能通过 verilator lint。
+
+xezim 的解析更宽松，1.0p1 能编译通过，但运行到第 6 个用例 `svuvm_error_probe` 即停住（`PASS=6`，无失败标记），因此 xezim 列记为 partial 而非 pass。用 `SVUVM_INJECT_SVCMD_DPI=1` 恢复旧的 C 源码注入方式对照跑，停在同一位置，说明这是 1.0p1 与桥的既有兼容问题，与 DPI 符号来源无关。
 
 ### 3.3 verilator：官方 DPI 后端缺失，本仓库自建标准 VPI adapter
 
@@ -151,22 +157,22 @@ opt-in 路径用标准 IEEE 1800 VPI 实现 HDL 后门（nightly `b90547e6` 下�
 `test/base_test/uvm_dpi_adapter.cc` adapter：
 
 - **跳过** `uvm_hdl.c`，不链接官方 VPI 后端；
-- **纳入被测版本自带的** `uvm_regex.cc`（adapter 内嵌）与 `uvm_svcmd_dpi.c`（独立 C-linkage
-  TU，经 `sim_runner.py` 生成包装；版本相关的 regex/svcmd 源码跟随被测版本，1.2 与 3.2 的
-  regex API 是两代重写），polling 源码仅在被测版本
-  提供时条件编译；**不再 include `uvm_common.c`**。svcmd 独立成 TU 是为了让 1.1d 的无参
-  `uvm_dpi_get_next_arg_c()` 与恒定头 `inc/uvm_dpi.h` 的带参声明分处两个编译单元，避免
-  编译期冲突；C 链接按未改编符号名解析，1.2+ 的 strong 定义仍覆盖 .so 内 compat 的 weak；
-- **compat 已编入 `_svuvm.so`**：7 个 weak 符号覆盖全部版本，无探测、无 `-D` 宏；
-  `m_uvm_report_dpi` / `int_str_max` 在所有版本都由它提供，其余 svcmd 符号在
-  1.2+ 被被测 `uvm_svcmd_dpi.c` 的 strong 定义覆盖；
+- **纳入被测版本自带的** `uvm_regex.cc`（1.1 及以后 adapter 内嵌；1.0p1 的这份是 C++，按文件
+  内容识别后独立成 TU 并定义 `UVM_REGEX_STANDALONE`，否则 `<map>` / `<iostream>` 模板会落在
+  `extern "C"` 块里），polling 源码仅在被测版本提供时条件编译；**不再 include `uvm_common.c`**。
+  不再纳入 `uvm_svcmd_dpi.c`——12 个 svcmd/regex DPI 符号由 `_svuvm.so` 提供；
+- **compat 已编入 `_svuvm.so`**：`m_uvm_report_dpi` / `int_str_max` / `push_data` /
+  `walk_level` 四个 weak 符号覆盖全部版本，无探测、无 `-D` 宏；另有
+  `src/svuvm/uvm_dpi_svcmd.c` 导出的 12 个 weak svcmd 符号（A 组 `dpi_*` 与 B/C 组
+  `uvm_dpi_*`），实现内按 `dlsym` + `dladdr` → `dl_iterate_phdr` 两阶段 → 自实现三层解析宿主，
+  不直呼同名符号（否则解析到自己会无限递归）。宿主提供 strong 定义时按 strong-over-weak 让位；
 - 用独立编译单元 `test/base_test/uvm_hdl_vpi.c` 以标准 IEEE 1800 VPI 实现 6 个
   `uvm_hdl_*`：`vpi_handle_by_name` 按名查询 + `vpi_get_value`/`vpi_put_value` 读写，写入前
   `memcpy` 到本地 `cur[]` 做 read-modify-write 保高位，release 用 `vpiSuppressVal`，
   `uvm_hdl_max_width()` 查参失败回退 1024。错误经 weak `m_uvm_report_dpi` 汇入真实 report
   server。写访存走 `vpi_put_value`，不需要 `--public-flat-rw`。
 
-于是 verilator run 覆盖 1.2 起的 10 个版本。`uvm-2017-1.1` 的 `do_bus_access` 用了
+于是 verilator run 覆盖 12 个版本：1.1a、1.1d 与 1.2 起的 10 个。`uvm-2017-1.1` 的 `do_bus_access` 用了
 无 cast 的嵌套 stream，旧版 verilator 会生成非法 C++（`VlQueue<unsigned char>` → `IData`，
 issue #9414）；上游已在 commit `ced21b319` 修复，含该修复的 nightly（`b90547e6` 起）下无需源码补丁
 即通过。lint 仍作为全 15 版本的接口比对保留。

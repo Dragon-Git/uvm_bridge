@@ -447,19 +447,31 @@ def test_vpi_put_value_flags():
             lambda: v.vpi_put_value(obj, v.VpiValue(v.vpiIntVal, 0), None,
                                      v.vpiNoDelay))
 
-    # Delay flags: on xezim the value lands immediately; Verilator schedules
-    # inertial/transport writes for later simulation time, so an immediate
-    # read still sees the old value. Assert the write-back only where it is
-    # deterministic, and verify the call is accepted everywhere.
-    is_verilator = "verilator" in _product().lower()
-    try_api("vpi_put_value(vpiInertialDelay)",
-            lambda: v.vpi_put_value(obj, v.VpiValue(v.vpiIntVal, 0x1234), t, v.vpiInertialDelay))
-    if not is_verilator:
-        check(read_int() == 0x1234, "put_value(vpiInertialDelay) read back", f"got 0x{read_int() & 0xFFFFFFFF:X}")
-    try_api("vpi_put_value(vpiTransportDelay)",
-            lambda: v.vpi_put_value(obj, v.VpiValue(v.vpiIntVal, 0x5678), t, v.vpiTransportDelay))
-    if not is_verilator:
-        check(read_int() == 0x5678, "put_value(vpiTransportDelay) read back", f"got 0x{read_int() & 0xFFFFFFFF:X}")
+    # Delay flags are scheduled writes. Verilator defers inertial but applies
+    # transport immediately; XEZIM changed from treating both as vpiNoDelay
+    # (0.11.7 release) to scheduling both for a later delta (upstream 7194493,
+    # "Sync core revision"). Probe each flag separately instead of keying off
+    # the product string, then assert the behaviour it really implements.
+    for label, value, flag in (
+        ("InertialDelay", 0x1234, v.vpiInertialDelay),
+        ("TransportDelay", 0x5678, v.vpiTransportDelay),
+    ):
+        v.vpi_put_value(obj, v.VpiValue(v.vpiIntVal, 0), t, v.vpiNoDelay)
+        v.vpi_put_value(obj, v.VpiValue(v.vpiIntVal, 0x1111), t, flag)
+        lands_immediately = read_int() == 0x1111
+        v.vpi_put_value(obj, v.VpiValue(v.vpiIntVal, 0), t, v.vpiNoDelay)
+
+        try_api(f"vpi_put_value(vpi{label})",
+                lambda val=value, f=flag:
+                v.vpi_put_value(obj, v.VpiValue(v.vpiIntVal, val), t, f))
+        if lands_immediately:
+            check(read_int() == value, f"put_value(vpi{label}) read back",
+                  f"expected 0x{value:X}, got 0x{read_int() & 0xFFFFFFFF:X}")
+        else:
+            # A zero-delay delayed write is pending, not lost: the immediate
+            # read must still see the seeded value.
+            check(read_int() == 0, f"put_value(vpi{label}) deferred to later delta",
+                  f"got 0x{read_int() & 0xFFFFFFFF:X}")
     svuvm.uvm_hdl_deposit("top.dpi_vec_test", svuvm.VpiVecVal(0xBABABABA, 0x0))
 
 

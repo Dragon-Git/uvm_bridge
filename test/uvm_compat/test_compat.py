@@ -61,6 +61,8 @@ VERILATOR = [
 ]
 XEZIM = [
     ("uvm-1.1a", "pass"),
+    ("uvm-1.1b", "pass"),
+    ("uvm-1.1c", "pass"),
     ("uvm-1.1d", "pass"),
     ("uvm-1.2", "pass"),
     ("uvm-2017-0.9", "pass"),
@@ -73,14 +75,15 @@ XEZIM = [
     ("uvm-2020-3.1", "pass"),
     ("uvm-2020-3.2", "pass"),
 ]
-# Both run legs cover UVM 1.1a/1.1d via version-decoupled adapters. UVM 1.1
-# has no report DPI; the unconditional compat bridge (src/svuvm/uvm11_compat.c,
-# zero probing) routes Python reports through the SV svuvm_report_dpi export
-# into the real report server, so the full base test passes on these two
-# versions too. (1.0p1/1.1b/1.1c remain fails for their own upstream reasons -
-# see docs/uvm-version-compatibility.md §3.1/§3.2.)
+# Both run legs cover UVM 1.1a/1.1d. UVM 1.1 has no report DPI; the compat
+# bridge in src/svuvm/uvm11_compat.c routes Python reports through the SV
+# svuvm_report_dpi export into the real report server, so 1.1a/1.1d run in
+# both legs. 1.1b/1.1c run under xezim; their tlm2 recording macros lack a
+# non-Questa fallback, which lint/verilator would hit (see §3.1).
+# 1.0p1 is not in this leg: it builds, but its runtime API surface diverges
+# (§3.2).
 # 2017-1.1's uncast nested stream (verilator issue #9414) is fixed upstream in
-# verilator nightly b90547e6+; no source workaround is needed any more.
+# verilator nightly b90547e6+; no source workaround is needed.
 VERILATOR_RUN = [
     ("uvm-1.1a", "pass"),
     ("uvm-1.1d", "pass"),

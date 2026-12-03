@@ -18,10 +18,19 @@
 extern "C" {
 #endif
 
-// The stable interface declaration header is always included: zero version
-// probing, no -D flags. The seven C symbols referenced by _svuvm.so are now
-// weak-defined inside that shared object by its compiled-in compat TU.
+// Runtime-resolved DPI helpers: redirecting m_uvm_report_dpi / int_str_max to
+// these shims keeps this object free of link-time references to _svuvm.so, so
+// it can be loaded before that library (see uvm_dpi_rt.h).
+#include "uvm_dpi_rt.h"
+
+// Stable interface declarations, identical on every version: no probing, no
+// -D flags.
 #include "uvm_dpi.h"
+
+// Redirect every DPI report/max call site (in uvm_regex.cc and below) to the
+// runtime shims. Defined AFTER uvm_dpi.h so its declarations stay untouched.
+#define m_uvm_report_dpi uvm_dpi_rt_report
+#define int_str_max      uvm_dpi_rt_int_str_max
 
 // Forward declaration: uvm_dpi.h omits this prototype; without it g++ would
 // mangle the symbol and the SV dlsym lookup would fail.
@@ -32,26 +41,18 @@ unsigned char uvm_re_compexecfree(const char* re, const char* str,
 // symbols are already inside _svuvm.so, while the tested uvm_svcmd_dpi.c stays
 // a separate extern "C" TU. 1.1d's no-arg uvm_dpi_get_next_arg_c() would
 // clash with inc/uvm_dpi.h in a single TU.
+// Pre-1.1 (1.0p1) ships a C++ uvm_regex.cc with its own extern "C" wrappers;
+// including it here would make every <iostream>/<map> template "have C
+// linkage". sim_runner detects that shape and compiles it as its own TU.
+#ifndef UVM_REGEX_STANDALONE
 #include "uvm_regex.cc"
+#endif
 
 // uvm_hdl_polling.c ships with 2020-3.2 but is absent from 2017-1.0.
-// sim_runner auto-defines UVM_HDL_POLLING when the file exists.
+// sim_runner defines UVM_HDL_POLLING when the file exists; its report calls
+// are redirected by the shim macros above.
 #ifdef UVM_HDL_POLLING
-#ifdef UVM_HDL_NO_REPORT
-/* XEZIM: redirect polling's report calls to a local sink so uvm_dpi_xezim.so
- * has no m_uvm_report_dpi reference (would cycle with _svuvm.so). */
-static void xezim_polling_no_report(int severity, char *id, char *message,
-                                    int verbosity, char *file, int linenum) {
-  (void)id; (void)verbosity; (void)file; (void)linenum;
-  fprintf(stderr, "UVM/DPI/HDL_POLLING[%d]: %s\n", severity,
-          message ? message : "");
-}
-#define m_uvm_report_dpi xezim_polling_no_report
-#endif
 #include "uvm_hdl_polling.c"
-#ifdef UVM_HDL_NO_REPORT
-#undef m_uvm_report_dpi
-#endif
 #endif
 
 

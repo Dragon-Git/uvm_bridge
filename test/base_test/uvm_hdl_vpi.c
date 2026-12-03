@@ -1,7 +1,7 @@
 // Standard IEEE 1800 VPI implementation of the UVM HDL backdoor.
 // Six uvm_hdl_* exports, built as an independent TU (see sim_runner).
-// Errors go through m_uvm_report_dpi; on XEZIM UVM_HDL_NO_REPORT keeps this TU
-// free of that external reference so it cannot form a dlopen cycle with _svuvm.so.
+// Errors go through the runtime report shim in uvm_dpi_rt.h, which resolves
+// m_uvm_report_dpi at call time and leaves no link-time reference behind.
 
 #include "svdpi.h"
 #include "vpi_user.h"
@@ -15,37 +15,25 @@
 extern "C" {
 #endif
 
-#include "uvm_dpi.h"  /* M_UVM_ERROR/M_UVM_NONE + m_uvm_report_dpi + 6 导出声明 */
+#include "uvm_dpi.h"      /* M_UVM_ERROR / M_UVM_NONE and the six prototypes */
+#include "uvm_dpi_rt.h"   /* runtime-resolved report channel */
 
-/* 4096-word (16384-bit) defensive cap. */
+/* 4096 words = 131072 bits; bounds the stack array shared by get/set. */
 #define UVM_VPI_VECVAL_MAX_WORDS 4096
 
-#ifndef UVM_HDL_NO_REPORT
 static char m_uvm_temp_print_buffer[1024];
-#endif
 
-#ifdef UVM_HDL_NO_REPORT
-/* XEZIM: no external m_uvm_report_dpi reference (would cycle with _svuvm.so,
- * which imports uvm_hdl_*). Backdoor diagnostics go to stderr only; the main
- * Python->svuvm_report_dpi report chain is separate and unaffected. */
-static void m_uvm_error(const char *id, const char *msg, ...) {
-  va_list argptr;
-  va_start(argptr, msg);
-  fprintf(stderr, "UVM ERROR %s: ", id ? id : "UVM/DPI");
-  vfprintf(stderr, msg, argptr);
-  fputc('\n', stderr);
-  va_end(argptr);
-}
-#else
+/* Report the backdoor diagnostic through the runtime shim: if a UVM report
+ * implementation is present in the global scope it is used, otherwise a
+ * local stderr fallback keeps this object free of any link-time dependency. */
 static void m_uvm_error(const char *id, const char *msg, ...) {
   va_list argptr;
   va_start(argptr, msg);
   vsnprintf(m_uvm_temp_print_buffer, sizeof(m_uvm_temp_print_buffer), msg, argptr);
   va_end(argptr);
-  m_uvm_report_dpi(M_UVM_ERROR, (char *)id, &m_uvm_temp_print_buffer[0], M_UVM_NONE,
-                   (char *)__FILE__, __LINE__);
+  uvm_dpi_rt_report(M_UVM_ERROR, (char *)id, &m_uvm_temp_print_buffer[0], M_UVM_NONE,
+                    (char *)__FILE__, __LINE__);
 }
-#endif
 
 static int UVM_HDL_MAX_WIDTH = 0;
 static int uvm_hdl_max_width(void) {
@@ -141,13 +129,31 @@ static int uvm_hdl_set_vlog(char *path, p_vpi_vecval value, PLI_INT32 flag) {
   }
 
   returnHandle = vpi_put_value(r, &value_s, &time_s, flag);
-  if (returnHandle == 0) {
-    vpi_release_handle(r);
-    m_uvm_error("UVM/DPI/VLOG_PUT",
-                "failed to set hdl path '%s'. Common reasons include a signal having an "
-                "unsupported type, such as a real or a string, or attempting to force a signal "
-                "that is not marked as /*verilator forceable*/", path);
-    return 0;
+  /* IEEE 1800 does not require a non-NULL return unless vpiReturnEvent was
+   * requested: some kernels return NULL on a successful write. Decide by
+   * reading the value back instead of trusting the return value or hard-coding
+   * a simulator name. For a pure release there is no written vector to check. */
+  if (returnHandle == 0 && flag != vpiReleaseFlag && value != NULL) {
+    s_vpi_value rb = {vpiVectorVal, {0}};
+    int ok = 1, j;
+    rb.value.vector = NULL;
+    vpi_get_value(r, &rb);
+    if (rb.format == vpiVectorVal && rb.value.vector != NULL) {
+      for (j = 0; j < chunks; ++j) {
+        if (rb.value.vector[j].aval != value[j].aval ||
+            rb.value.vector[j].bval != value[j].bval) { ok = 0; break; }
+      }
+    } else {
+      ok = 0;
+    }
+    if (!ok) {
+      vpi_release_handle(r);
+      m_uvm_error("UVM/DPI/VLOG_PUT",
+                  "failed to set hdl path '%s'. Common reasons include a signal having an "
+                  "unsupported type, such as a real or a string, or attempting to force a signal "
+                  "that is not marked as /*verilator forceable*/", path);
+      return 0;
+    }
   }
   /* read back the restored value written by vpi_put_value; skip for pure release. */
   if (flag == vpiReleaseFlag && value != NULL && value_s.value.vector != NULL) {

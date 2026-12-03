@@ -38,20 +38,23 @@ Every version below is exercised in CI on every push; the per-version detail -
 what fails, and which API is missing when it does - is in
 [docs/uvm-version-compatibility.md](docs/uvm-version-compatibility.md).
 
-| UVM | Full run (xezim) | Lint (Verilator) |
-| --- | --- | --- |
-| 1.2 | yes | yes |
-| IEEE 1800.2-2017 (0.9, 1.0, 1.1) | yes | yes |
-| IEEE 1800.2-2020 (1.0 … 3.2) | yes | yes |
-| 1.1a, 1.1d | – | yes |
-| 1.0p1, 1.1b, 1.1c | – | no |
+| UVM | Full run (xezim) | Full run (Verilator) | Lint (Verilator) |
+| --- | --- | --- | --- |
+| 1.2 | yes | yes | yes |
+| IEEE 1800.2-2017 (0.9, 1.0, 1.1) | yes | yes | yes |
+| IEEE 1800.2-2020 (1.0 … 3.2) | yes | yes | yes |
+| 1.1a, 1.1d | yes | yes | yes |
+| 1.1b, 1.1c | yes | no | no |
+| 1.0p1 | partial | no | no |
 
-The version matrix lints the bridge against each UVM release on Verilator rather than
-building and running it, because upstream UVM gains a Verilator HDL backend only at
-2020-3.2; the regular Verilator test job does build and run. 1.0p1 lacks three APIs the
-bridge uses; 1.1b and 1.1c fail on defects in UVM itself. All three are upstream, and none
-is worked around here. The 1.0 and 1.1 releases cannot run under xezim at all - their DPI
-source layout predates 1.2, which the xezim adapter is written against.
+The lint leg compares the bridge against every UVM release without building. The
+`--hdl-backend verilator-flat` path (standard IEEE 1800 VPI through
+`test/base_test/uvm_dpi_adapter.cc` + `uvm_hdl_vpi.c`) builds and runs 12 of them; the
+svcmd/regex DPI symbols come from `_svuvm.so` (`src/svuvm/uvm_dpi_svcmd.c`, all weak), so
+no UVM C source is compiled into the DUT. 1.0p1 lacks three APIs the bridge uses,
+and halts in the bridge's own API probe even under xezim; 1.1b and 1.1c fail to build on
+Verilator because of a defect in UVM itself, but run fully under xezim. All three are
+upstream limitations, and none is worked around here.
 
 ## Simulators
 

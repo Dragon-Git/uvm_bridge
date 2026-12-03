@@ -56,12 +56,20 @@ add_custom_command(
 # 收集源文件
 file(GLOB SVUVM_SOURCES "src/svuvm/*.cpp")
 
-# 创建nanobind模块
+# 创建 nanobind 模块：compat 与 svcmd DPI 作为独立 TU 编入 .so。
+# 两个 .c 必须各自成 TU（见文件头注释）：weak/strong 仲裁只发生在链接期。
 nanobind_add_module(
   _svuvm
   NOMINSIZE
   ${SVUVM_SOURCES}
+  src/svuvm/uvm11_compat.c
+  src/svuvm/uvm_dpi_svcmd.c
 )
+
+# svcmd DPI provider 用 dlsym/dlopen 加平台原生的已加载镜像枚举做宿主探测
+#（Linux: dl_iterate_phdr；macOS: dyld image API）。
+# glibc 2.34 起 dl* 符号已在 libc 内，旧平台仍需显式链 libdl。
+target_link_libraries(_svuvm PRIVATE ${CMAKE_DL_LIBS})
 
 # 添加代码生成的依赖 - 使用自定义目标而非直接引用文件路径
 add_custom_target(generate_vpi_attr DEPENDS ${CMAKE_SOURCE_DIR}/inc/vpi_attr.h)
