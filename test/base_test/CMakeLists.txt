@@ -128,27 +128,65 @@ if(WIN32)
     )
     set(SVUVM_LIB_DEPENDS ${SVUVM_LIB})
 
-    # Vtop.exe must export the real VPI implementations so that the runtime
-    # resolver in vpi_user_wrap.h can find them via GetProcAddress on the host
-    # module. Derive the list from Verilator's own source intersected with the
-    # stubs the pyd actually binds: /EXPORT: of an undefined symbol is LNK2001,
-    # and a symbol absent from verilated_vpi.cpp is left to the stub fallback.
+    # Vtop.exe must export every symbol the runtime resolvers in
+    # vpi_user_wrap.h look up in the host module: VPI functions, the two DPI
+    # scope entry points, all DPI exports bound from Python, the six uvm_hdl_*
+    # C imports and the report DPI export. Derive the list from what the host
+    # really defines intersected with the stubs the pyd actually binds:
+    # /EXPORT: of an undefined symbol is LNK2001, and a symbol absent from the
+    # host sources is left to the in-pyd stub fallback.
     set(VPI_SOURCE "$ENV{VERILATOR_ROOT}/include/verilated_vpi.cpp")
-    if(NOT EXISTS "${VPI_SOURCE}")
-        message(FATAL_ERROR "Verilator VPI source not found: ${VPI_SOURCE}")
+    set(SCOPE_SOURCE "$ENV{VERILATOR_ROOT}/include/verilated_dpi.cpp")
+    foreach(SOURCE_FILE IN ITEMS ${VPI_SOURCE} ${SCOPE_SOURCE})
+        if(NOT EXISTS "${SOURCE_FILE}")
+            message(FATAL_ERROR "Verilator source not found: ${SOURCE_FILE}")
+        endif()
+    endforeach()
+
+    # DPI export names come from the installed svuvm package's
+    # python_bridge_pkg_export.svh (shipped with the pip wheel) and from the
+    # generated Vtop__Dpi.h when a previous build left one behind. The
+    # inc/export_dpi.h prototype file is a generated, gitignored build
+    # artifact that does not exist in a clean checkout, so it must not be a
+    # required configure-time input here.
+    set(DPI_EXPORT_SOURCES "")
+    set(SVUVM_EXPORT_SVH ${SVUVM_DIR}/python_bridge_pkg_export.svh)
+    if(EXISTS "${SVUVM_EXPORT_SVH}")
+        list(APPEND DPI_EXPORT_SOURCES ${SVUVM_EXPORT_SVH})
     endif()
-    set(VPI_EXPORTS_FILE ${BUILD_DIR}/vpi_exports.txt)
+    set(UVM_GLOBALS_SVH ${UVM_HOME}/base/uvm_globals.svh)
+    if(EXISTS "${UVM_GLOBALS_SVH}")
+        list(APPEND DPI_EXPORT_SOURCES ${UVM_GLOBALS_SVH})
+    endif()
+    set(VTOP_DPI_HEADER ${BUILD_DIR}/Vtop__Dpi.h)
+    if(EXISTS "${VTOP_DPI_HEADER}")
+        list(APPEND DPI_EXPORT_SOURCES ${VTOP_DPI_HEADER})
+    endif()
+    set(HDL_SOURCE ${UVM_HOME}/dpi/uvm_hdl_verilator.c)
+    if(NOT EXISTS "${HDL_SOURCE}")
+        message(FATAL_ERROR "uvm_hdl_verilator.c not found: ${HDL_SOURCE}")
+    endif()
+
+    set(HOST_EXPORTS_FILE ${BUILD_DIR}/host_exports.txt)
+    set(HOST_EXPORT_ARGS "")
+    foreach(DPI_SOURCE IN LISTS DPI_EXPORT_SOURCES)
+        list(APPEND HOST_EXPORT_ARGS --dpi-source ${DPI_SOURCE})
+    endforeach()
     execute_process(
         COMMAND ${Python_EXECUTABLE} ${PROJECT_ROOT}/script/gen_vpi_exports.py
                 ${VPI_SOURCE} ${PROJECT_ROOT}/inc/dpi_stub.c
-                --output ${VPI_EXPORTS_FILE}
-        RESULT_VARIABLE VPI_EXPORTS_RESULT
+                --scope-source ${SCOPE_SOURCE}
+                --hdl-source ${HDL_SOURCE}
+                ${HOST_EXPORT_ARGS}
+                --output ${HOST_EXPORTS_FILE}
+        RESULT_VARIABLE HOST_EXPORTS_RESULT
     )
-    if(NOT VPI_EXPORTS_RESULT EQUAL 0)
-        message(FATAL_ERROR "Failed to derive VPI exports: ${VPI_EXPORTS_RESULT}")
+    if(NOT HOST_EXPORTS_RESULT EQUAL 0)
+        message(FATAL_ERROR "Failed to derive host exports: ${HOST_EXPORTS_RESULT}")
     endif()
-    file(STRINGS ${VPI_EXPORTS_FILE} VPI_EXPORT_FLAGS)
-    message(STATUS "VPI exports for Vtop.exe: ${VPI_EXPORT_FLAGS}")
+    file(STRINGS ${HOST_EXPORTS_FILE} HOST_EXPORT_FLAGS)
+    list(LENGTH HOST_EXPORT_FLAGS HOST_EXPORT_COUNT)
+    message(STATUS "Host exports for Vtop.exe: ${HOST_EXPORT_COUNT} symbols")
 
     get_filename_component(PYTHON_LIB_DIR ${Python_EXECUTABLE} DIRECTORY)
     set(PYTHON_LIB_DIR ${PYTHON_LIB_DIR}/libs)
@@ -160,15 +198,22 @@ if(WIN32)
         -LDFLAGS "/DELAYLOAD:${SVUVM_DLL_NAME}"
         -LDFLAGS "delayimp.lib"
     )
-    foreach(VPI_FLAG IN LISTS VPI_EXPORT_FLAGS)
-        list(APPEND LDFLAGS -LDFLAGS ${VPI_FLAG})
+    foreach(HOST_FLAG IN LISTS HOST_EXPORT_FLAGS)
+        list(APPEND LDFLAGS -LDFLAGS ${HOST_FLAG})
     endforeach()
     set(VTOP_EXE ${BUILD_DIR}/Vtop.exe)
+    # Post-link gate: link.exe silently drops /EXPORT: entries it cannot
+    # resolve, so verify the two mandatory scope symbols are really in the PE
+    # export table (otherwise the first DPI call aborts with VL_FATAL_MT).
+    set(POST_BUILD_COMMANDS
+        COMMAND ${Python_EXECUTABLE}
+                ${PROJECT_ROOT}/script/check_host_exports.py ${VTOP_EXE})
 else()
     set(SVUVM_LIB_DEPENDS "")
     set(LDFLAGS ${SVUVM_CONFIG_OUTPUT})
     string(REGEX MATCH "-LDFLAGS \"[^\"]*\"" LDFLAGS "${LDFLAGS}")
     set(VTOP_EXE ${BUILD_DIR}/Vtop)
+    set(POST_BUILD_COMMANDS "")
 endif()
 
 # Git-Bash make treats backslashes in VERILATOR_ROOT as escapes and eats
@@ -204,6 +249,7 @@ endif()
 
 add_custom_target(build
     COMMAND ${CMAKE_COMMAND} -E env ${BUILD_ENV} ${VERILATOR_CMD} ${VERILATOR_FLAGS} ${INCLUDE_DIRS} ${SV_SOURCES} ${CXX_CFLAGS} ${LDFLAGS}
+    ${POST_BUILD_COMMANDS}
     DEPENDS ${SVUVM_LIB_DEPENDS}
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     COMMENT "Building Vtop with verilator"
