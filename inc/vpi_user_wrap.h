@@ -2,10 +2,11 @@
 #define VPI_USER_WRAP_H
 
 #include "sv_vpi_user.h"
+#include "svdpi.h"  // svScope / svSetScope / svGetScopeFromName (DPI scope API)
 #include "vpi_user.h"
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
-#include <dlfcn.h>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -21,6 +22,51 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 #include "bridge_error.h"
+
+// Cross-platform dynamic loading.
+//
+// Windows: GetProcAddress((HMODULE)NULL, ...) is illegal -- it never searches
+// the loaded modules and always returns NULL.  RTLD_DEFAULT must therefore be
+// the *host executable's* module handle, which is the closest analogue of the
+// POSIX "global scope" for a PE image (the host EXE is the module whose export
+// table carries Verilator's real VPI implementation).  We intentionally do not
+// fall back to python.exe here: an in-process Vtop.exe is the only host that
+// exports vpi_*, and the resolver below keeps a static fallback for the case
+// where the extension is imported by a plain interpreter.
+//
+// dlerror() must follow POSIX semantics: NULL means "no error since the last
+// clear", non-NULL means the last lookup failed.  A real per-thread message is
+// kept so a missing symbol is observable and cannot be mistaken for success.
+#ifdef _WIN32
+  #include <windows.h>
+  #ifndef RTLD_DEFAULT
+    #define RTLD_DEFAULT ((void *)GetModuleHandle(NULL))
+  #endif
+  inline const char *&svuvm_dl_error_state() {
+    static thread_local const char *state = nullptr;
+    return state;
+  }
+  inline void *svuvm_dlsym(void *handle, const char *symbol) {
+    FARPROC proc = GetProcAddress((HMODULE)handle, symbol);
+    if (proc == nullptr) {
+      static thread_local std::string message;
+      message = std::string("symbol not found: ") + symbol;
+      svuvm_dl_error_state() = message.c_str();
+      return nullptr;
+    }
+    svuvm_dl_error_state() = nullptr;
+    return (void *)proc;
+  }
+  inline const char *svuvm_dlerror() {
+    const char *state = svuvm_dl_error_state();
+    svuvm_dl_error_state() = nullptr;  // POSIX dlerror() clears after reading.
+    return state;
+  }
+  #define dlsym(handle, symbol) svuvm_dlsym((handle), (symbol))
+  #define dlerror() svuvm_dlerror()
+#else
+  #include <dlfcn.h>
+#endif
 
 namespace nb = nanobind;
 
@@ -156,6 +202,162 @@ auto vpi_func_optional(const char *name, Func fallback_func) {
       });
 }
 
+// 解析一个 VPI 入口点的真实实现。
+//
+// POSIX: 原样返回 native_or_stub —— 与修改前的静态绑定逐字节一致，零行为变化。
+// Windows: _svuvm.pyd 把 VPI 调用在链接期绑进了自己内部的 no-op stub（PE 没有
+// ELF 那种全局符号介入，MSVC 也没有弱符号），因此运行时必须向宿主 EXE 的导出表
+// 查询真实实现。查不到时（例如被普通 python.exe 直接 import）回退到 stub，保证
+// 模块仍可加载、不崩溃。
+//
+// 该函数本身不持有任何全局可变状态；调用点用 function-local static 缓存结果
+// （C++11 起多线程安全），既做到至多解析一次，又不会与 capabilities() 的懒
+// 初始化互相依赖而形成循环。
+template <typename Fn>
+Fn svuvm_vpi_resolve(const char *name, Fn native_or_stub) {
+#ifdef _WIN32
+  dlerror();
+  void *sym = dlsym(RTLD_DEFAULT, name);
+  if (sym != nullptr && dlerror() == nullptr) {
+    return reinterpret_cast<Fn>(sym);
+  }
+#else
+  (void)name;  // POSIX 静态绑定，名字不参与解析。
+#endif
+  return native_or_stub;
+}
+
+// 解析一次并缓存的取用方式。
+//
+// 调用点统一写成 SVUVM_VPI(vpi_handle_by_name)(name, scope)：POSIX 上展开为
+// 原来的函数指针，与静态绑定逐字节等价；Windows 上首次调用时向宿主 EXE 的
+// 导出表解析，之后走 function-local static（C++11 起多线程安全），所以热路径
+// 只是一次指针读取。查不到符号时回退到 dpi_stub.c 编进 pyd 的 stub —— 那样
+// 普通 python.exe 直接 import 也不会崩，只是拿到 no-op。
+//
+// 用宏而不是在每个调用点手写 svuvm_vpi_resolve<T>(...)，是因为符号名必须和
+// 函数指针成对出现：手写一次就有一次抄错名字、把它指到另一个 VPI 入口的机会。
+#define SVUVM_VPI(fn) svuvm_vpi<&fn>(#fn)
+
+template <auto Fn>
+auto svuvm_vpi(const char *name) {
+  static const auto resolved = svuvm_vpi_resolve<decltype(Fn)>(name, Fn);
+  return resolved;
+}
+
+// ---------------------------------------------------------------------------
+// DPI export resolver: exact mirror of the VPI resolver above.
+//
+// The pyd statically binds DPI exports to inc/dpi_stub.c's no-op definitions.
+// On Windows (PE, no symbol interposition, no weak symbols) the real DPI export
+// is a bare C symbol in Vtop.exe's export table, so it must be resolved at
+// runtime. POSIX keeps the static binding and never probes the host.
+//
+// The returned binding carries BOTH the resolved pointer and the original stub.
+// dpi_func_wrap() needs the stub as a fallback when no DPI scope can be set --
+// calling a Verilator DPI export without a scope aborts via VL_FATAL_MT.
+// ---------------------------------------------------------------------------
+template <auto Fn>
+struct svuvm_dpi_binding {
+  using pointer = decltype(Fn);
+
+  pointer resolved = Fn;
+  pointer fallback = Fn;
+
+  template <typename... Args>
+  auto operator()(Args &&...args) const {
+    return resolved(std::forward<Args>(args)...);
+  }
+};
+
+template <auto Fn>
+auto svuvm_dpi(const char *name) {
+  static const auto resolved = svuvm_vpi_resolve<decltype(Fn)>(name, Fn);
+  return svuvm_dpi_binding<Fn>{resolved, Fn};
+}
+
+#define SVUVM_DPI(fn) svuvm_dpi<&fn>(#fn)
+
+// ---------------------------------------------------------------------------
+// DPI scope helpers shared by dpi_func_wrap() and the report dispatcher.
+//
+// enter() returns the previously installed scope, or a private sentinel when
+// the host could not supply a usable scope. leave() is a no-op for the
+// sentinel and restores the saved scope otherwise. The RAII wrapper makes the
+// "enter -> call -> restore" order exception safe; it is declared before the
+// GIL release at call sites so the GIL is re-acquired before scope restore.
+//
+// POSIX deliberately keeps the historical static call
+// svSetScope(svGetScopeFromName("python_bridge_pkg")) and never probes.
+// ---------------------------------------------------------------------------
+inline svScope svuvm_dpi_scope_unresolved() noexcept {
+  static char sentinel = 0;
+  return static_cast<svScope>(&sentinel);
+}
+
+inline bool svuvm_dpi_scope_ok(svScope saved) noexcept {
+  return saved != svuvm_dpi_scope_unresolved();
+}
+
+using svuvm_set_scope_fn = svScope (*)(svScope);
+using svuvm_get_scope_fn = svScope (*)(const char *);
+
+inline svScope svuvm_dpi_scope_enter(const char *const *scope_names,
+                                     std::size_t count) {
+#ifdef _WIN32
+  static const auto set_scope =
+      svuvm_vpi_resolve<svuvm_set_scope_fn>("svSetScope", &svSetScope);
+  static const auto get_scope =
+      svuvm_vpi_resolve<svuvm_get_scope_fn>("svGetScopeFromName",
+                                           &svGetScopeFromName);
+  svScope target = nullptr;
+  for (std::size_t i = 0; i < count; ++i) {
+    target = get_scope(scope_names[i]);
+    if (target != nullptr) {
+      break;
+    }
+  }
+  if (target == nullptr) {
+    return svuvm_dpi_scope_unresolved();
+  }
+  return set_scope(target);
+#else
+  (void)count;  // Historical POSIX behaviour: first name, static binding.
+  return svSetScope(svGetScopeFromName(scope_names[0]));
+#endif
+}
+
+inline svScope svuvm_dpi_scope_enter() {
+  static const char *const names[] = {"python_bridge_pkg",
+                                      "python_bridge_pkg::"};
+  return svuvm_dpi_scope_enter(names, 2);
+}
+
+inline void svuvm_dpi_scope_leave(svScope saved) {
+#ifdef _WIN32
+  if (saved == svuvm_dpi_scope_unresolved()) {
+    return;
+  }
+  static const auto set_scope =
+      svuvm_vpi_resolve<svuvm_set_scope_fn>("svSetScope", &svSetScope);
+  set_scope(saved);
+#else
+  svSetScope(saved);
+#endif
+}
+
+class svuvm_dpi_scope_restore {
+ public:
+  explicit svuvm_dpi_scope_restore(svScope saved) : saved_(saved) {}
+  ~svuvm_dpi_scope_restore() { svuvm_dpi_scope_leave(saved_); }
+
+  svuvm_dpi_scope_restore(const svuvm_dpi_scope_restore &) = delete;
+  svuvm_dpi_scope_restore &operator=(const svuvm_dpi_scope_restore &) = delete;
+
+ private:
+  svScope saved_;
+};
+
 // ---------------------------------------------------------------------------
 // Dedicated optional-binding factory for the two IEEE 1800 *byte buffer*
 // routines (38.9 vpi_get_data / 38.33 vpi_put_data):
@@ -263,15 +465,15 @@ nb::object vpi_handle_multi_wrap(int type, nb::args ref_handles) {
   };
 
   if (n == 2)
-    return convert(vpi_handle_multi(type, h(0), h(1)));
+    return convert(SVUVM_VPI(vpi_handle_multi)(type, h(0), h(1)));
   if (n == 3)
-    return convert(vpi_handle_multi(type, h(0), h(1), h(2)));
+    return convert(SVUVM_VPI(vpi_handle_multi)(type, h(0), h(1), h(2)));
   if (n == 4)
-    return convert(vpi_handle_multi(type, h(0), h(1), h(2), h(3)));
+    return convert(SVUVM_VPI(vpi_handle_multi)(type, h(0), h(1), h(2), h(3)));
   if (n == 5)
-    return convert(vpi_handle_multi(type, h(0), h(1), h(2), h(3), h(4)));
+    return convert(SVUVM_VPI(vpi_handle_multi)(type, h(0), h(1), h(2), h(3), h(4)));
   if (n == 6)
-    return convert(vpi_handle_multi(type, h(0), h(1), h(2), h(3), h(4), h(5)));
+    return convert(SVUVM_VPI(vpi_handle_multi)(type, h(0), h(1), h(2), h(3), h(4), h(5)));
 
   throw BridgeInvalidArgument(
       "vpi_handle_multi supports at most six reference handles");
@@ -279,17 +481,20 @@ nb::object vpi_handle_multi_wrap(int type, nb::args ref_handles) {
 
 void vpi_get_delays_wrap(nb::object object, p_vpi_delay delay_p) {
   vpiHandle handle = convert(object);
-  vpi_get_delays(handle, delay_p);
+  SVUVM_VPI(vpi_get_delays)(handle, delay_p);
 }
 
 void vpi_put_delays_wrap(nb::object object, p_vpi_delay delay_p) {
   vpiHandle handle = convert(object);
-  vpi_put_delays(handle, delay_p);
+  SVUVM_VPI(vpi_put_delays)(handle, delay_p);
 }
 
 void vpi_get_value_wrap(nb::object object, p_vpi_value value_p) {
+  // Windows: resolve the host VPI implementation once on first call; POSIX
+  // returns &vpi_get_value unchanged.  The stub fallback keeps plain-python
+  // imports (no Vtop.exe host) safe.
   vpiHandle handle = convert(object);
-  vpi_get_value(handle, value_p);
+  SVUVM_VPI(vpi_get_value)(handle, value_p);
 }
 
 nb::object vpi_put_value_wrap(nb::object object, p_vpi_value value_p,
@@ -315,7 +520,7 @@ nb::object vpi_put_value_wrap(nb::object object, p_vpi_value value_p,
     }
   }
   vpiHandle handle = convert(object);
-  vpiHandle h = vpi_put_value(handle, value_p, time_p, flags);
+  vpiHandle h = SVUVM_VPI(vpi_put_value)(handle, value_p, time_p, flags);
   return convert(h);
 }
 
@@ -361,7 +566,7 @@ void vpi_get_value_array_wrap(nb::object object, nb::object arrayvalue_obj,
   p_vpi_arrayvalue arrayvalue_p =
       &nb::cast<s_vpi_arrayvalue &>(arrayvalue_obj);
   check_arrayvalue_num(arrayvalue_obj, num, "vpi_get_value_array");
-  vpi_get_value_array(handle, arrayvalue_p, index_p, num);
+  SVUVM_VPI(vpi_get_value_array)(handle, arrayvalue_p, index_p, num);
 }
 
 void vpi_put_value_array_wrap(nb::object object, nb::object arrayvalue_obj,
@@ -370,19 +575,19 @@ void vpi_put_value_array_wrap(nb::object object, nb::object arrayvalue_obj,
   p_vpi_arrayvalue arrayvalue_p =
       &nb::cast<s_vpi_arrayvalue &>(arrayvalue_obj);
   check_arrayvalue_num(arrayvalue_obj, num, "vpi_put_value_array");
-  vpi_put_value_array(handle, arrayvalue_p, index_p, num);
+  SVUVM_VPI(vpi_put_value_array)(handle, arrayvalue_p, index_p, num);
 }
 
 void vpi_get_time_wrap(nb::object object, p_vpi_time time_p) {
   // IEEE 1800 38.25 allows a NULL object (global simulation time). convert()
   // maps nb::none() to a NULL vpiHandle, so None is forwarded unchanged.
   vpiHandle handle = convert(object);
-  vpi_get_time(handle, time_p);
+  SVUVM_VPI(vpi_get_time)(handle, time_p);
 }
 
 void *vpi_get_userdata_wrap(nb::object object) {
   vpiHandle handle = convert(object);
-  return vpi_get_userdata(handle);
+  return SVUVM_VPI(vpi_get_userdata)(handle);
 }
 
 // ---------------------------------------------------------------------------
@@ -477,7 +682,7 @@ PLI_INT32 vpi_put_userdata_wrap(nb::object object, nb::object userdata) {
     nb::capsule cap = nb::cast<nb::capsule>(userdata);
     data = cap.data();
   }
-  PLI_INT32 rc = vpi_put_userdata(handle, data);
+  PLI_INT32 rc = SVUVM_VPI(vpi_put_userdata)(handle, data);
 
   // Only a handle can carry userdata, so there is nothing to keep alive for a
   // NULL handle. Every registry mutation here is safe: installing a capsule
@@ -501,7 +706,7 @@ inline void forget_userdata_keepalive(vpiHandle handle) noexcept {
 
 PLI_INT32 vpi_release_handle_wrap(nb::object object) {
   vpiHandle handle = convert(object);
-  PLI_INT32 rc = vpi_release_handle(handle);
+  PLI_INT32 rc = SVUVM_VPI(vpi_release_handle)(handle);
   // Symmetry with vpi_put_userdata_wrap: a failed release means the
   // simulator still holds the raw userdata pointer, so keep the capsule
   // alive. Only a successful release ends the keepalive window.
@@ -513,7 +718,7 @@ PLI_INT32 vpi_release_handle_wrap(nb::object object) {
 
 PLI_INT32 vpi_free_object_wrap(nb::object object) {
   vpiHandle handle = convert(object);
-  PLI_INT32 rc = vpi_free_object(handle);
+  PLI_INT32 rc = SVUVM_VPI(vpi_free_object)(handle);
   // Same reasoning as vpi_release_handle_wrap: drop the keepalive only when
   // the simulator confirmed the object was freed.
   if (rc == 1) {
@@ -532,18 +737,22 @@ nb::object vpi_handle_by_multi_index_wrap(nb::object object, PLI_INT32 num_index
   // make the simulator read past the buffer.
   (void)num_index;
   PLI_INT32 count = static_cast<PLI_INT32>(index_array.size());
-  vpiHandle h = vpi_handle_by_multi_index(
+  vpiHandle h = SVUVM_VPI(vpi_handle_by_multi_index)(
       handle, count, const_cast<PLI_INT32 *>(index_array.data()));
   return convert(h);
 }
 
 int vpi_mcd_printf_wrap(unsigned int mcd, const std::string &format) {
-  int result = vpi_mcd_printf(mcd, (char *)"%s", format.c_str());
+  int result = SVUVM_VPI(vpi_mcd_printf)(mcd, (char *)"%s", format.c_str());
   return result;
 }
 
 int vpi_printf_wrap(const std::string &format) {
-  int result = vpi_printf((char *)"%s", format.c_str());
+  // Windows: vpi_printf is a no-op stub inside the pyd unless we bind the
+  // real implementation exported by Vtop.exe.  All [PASS]/[SKIP]/[FAIL]
+  // markers in base_test go through this call, so resolving it is what makes
+  // the Windows run observable at all.  POSIX keeps the static binding.
+  int result = SVUVM_VPI(vpi_printf)((PLI_BYTE8 *)"%s", format.c_str());
   return result;
 }
 
@@ -594,7 +803,7 @@ int vpi_control_wrap(int operation, nb::args args) {
   if ((operation >= 627 && operation <= 630) || operation == 632 ||
       (operation >= 639 && operation <= 644) || operation == 647 ||
       operation == 648)
-    return vpi_control(operation, vpi_control_handle_arg(at(0)));
+    return SVUVM_VPI(vpi_control)(operation, vpi_control_handle_arg(at(0)));
 
   // vpiStop / vpiFinish take an integer "diagnostic level".
   if (operation == 66 /* vpiStop */ || operation == 67 /* vpiFinish */) {
@@ -606,7 +815,7 @@ int vpi_control_wrap(int operation, nb::args args) {
         arg = 0;
       }
     }
-    return vpi_control(operation, arg);
+    return SVUVM_VPI(vpi_control)(operation, arg);
   }
 
   // IEEE 1800-2023 38.4: vpiReset shall be passed three additional integer
@@ -625,12 +834,12 @@ int vpi_control_wrap(int operation, nb::args args) {
       }
       return val;
     };
-    return vpi_control(operation, int_arg(0), int_arg(1), int_arg(2));
+    return SVUVM_VPI(vpi_control)(operation, int_arg(0), int_arg(1), int_arg(2));
   }
 
   // vpiSetInteractiveScope takes a single scope handle.
   if (operation == 69 /* vpiSetInteractiveScope */)
-    return vpi_control(operation, vpi_control_handle_arg(at(0)));
+    return SVUVM_VPI(vpi_control)(operation, vpi_control_handle_arg(at(0)));
 
   // Per-assertion controls (IEEE 39.5). 620..622 need only the assertion
   // handle; 623 (Kill) and 625 (DisableStep) also take a start time; 624
@@ -647,28 +856,28 @@ int vpi_control_wrap(int operation, nb::args args) {
           step = 0;
         }
       }
-      return vpi_control(operation, handle, time_p, step);
+      return SVUVM_VPI(vpi_control)(operation, handle, time_p, step);
     }
     if (operation == 623 /* Kill */ || operation == 625 /* DisableStep */)
-      return vpi_control(operation, handle, time_p);
-    return vpi_control(operation, handle);
+      return SVUVM_VPI(vpi_control)(operation, handle, time_p);
+    return SVUVM_VPI(vpi_control)(operation, handle);
   }
 
   // Per-assertion pass/fail/vacuous action controls (633..638) take just the
   // assertion handle.
   if (operation >= 633 && operation <= 638)
-    return vpi_control(operation, vpi_control_handle_arg(at(0)));
+    return SVUVM_VPI(vpi_control)(operation, vpi_control_handle_arg(at(0)));
 
   // vpiAssertionLock / vpiAssertionUnlock (645/646, IEEE 1800-2023 39.5.2)
   // each take one assertion handle. They used to fall through to the bare
   // vpi_control(operation) call and had that handle silently discarded.
   if (operation == 645 /* vpiAssertionLock */ ||
       operation == 646 /* vpiAssertionUnlock */)
-    return vpi_control(operation, vpi_control_handle_arg(at(0)));
+    return SVUVM_VPI(vpi_control)(operation, vpi_control_handle_arg(at(0)));
 
   // Unknown / unruntime-supported operation: forward with no trailing args so
   // the simulator can emit its standard "operation not supported" diagnostic.
-  return vpi_control(operation);
+  return SVUVM_VPI(vpi_control)(operation);
 }
 
 struct CallbackInfo {
@@ -764,9 +973,9 @@ inline bool strict_callback_errors() noexcept {
 // the whole simulation fail so "passed but never executed" cannot stay green.
 inline void report_strict_callback(const char *label,
                                    const char *detail) noexcept {
-  vpi_printf((char *)"ERROR [uvm_bridge] strict callback failure in %s: %s\n",
-             const_cast<char *>(label), const_cast<char *>(detail));
-  vpi_control(vpiStop, 1);
+  SVUVM_VPI(vpi_printf)((char *)"ERROR [uvm_bridge] strict callback failure in %s: %s\n",
+                        const_cast<char *>(label), const_cast<char *>(detail));
+  SVUVM_VPI(vpi_control)(vpiStop, 1);
 }
 
 template <class Fn, class... Args>
@@ -937,7 +1146,7 @@ make_callback_info_owner(const std::shared_ptr<CallbackInfo> &sp) {
 // registration, move a shared_ptr copy into `registered` so the callback stays
 // alive even if the Python wrapper object is garbage-collected first.
 inline nb::object vpi_register_cb_wrap(p_cb_data cb_data_p) {
-  vpiHandle handle = vpi_register_cb(cb_data_p);
+  vpiHandle handle = SVUVM_VPI(vpi_register_cb)(cb_data_p);
   if (handle != nullptr && cb_data_p != nullptr) {
     auto sp = callback_info_from_raw(cb_data_p->user_data);
     if (sp) {
@@ -948,7 +1157,7 @@ inline nb::object vpi_register_cb_wrap(p_cb_data cb_data_p) {
 }
 
 inline nb::object vpi_register_systf_wrap(p_vpi_systf_data systf_data_p) {
-  vpiHandle handle = vpi_register_systf(systf_data_p);
+  vpiHandle handle = SVUVM_VPI(vpi_register_systf)(systf_data_p);
   if (handle != nullptr && systf_data_p != nullptr) {
     auto sp = callback_info_from_raw(systf_data_p->user_data);
     if (sp) {
@@ -964,7 +1173,7 @@ inline nb::object vpi_register_systf_wrap(p_vpi_systf_data systf_data_p) {
 // the CallbackInfo alive; if not, the simulator has just stopped using it.
 inline PLI_INT32 vpi_remove_cb_wrap(nb::object cb_obj) {
   vpiHandle handle = convert(cb_obj);
-  PLI_INT32 rc = vpi_remove_cb(handle);
+  PLI_INT32 rc = SVUVM_VPI(vpi_remove_cb)(handle);
   if (rc == 1 && handle != nullptr) {
     LifetimeRegistry::instance().release_cb(handle);
   }
@@ -979,7 +1188,7 @@ inline PLI_INT32 vpi_remove_cb_wrap(nb::object cb_obj) {
 inline void vpi_get_cb_info_wrap(nb::object object, nb::object cb_data_obj) {
   vpiHandle handle = convert(object);
   p_cb_data cb_data_p = &nb::cast<s_cb_data &>(cb_data_obj);
-  vpi_get_cb_info(handle, cb_data_p);
+  SVUVM_VPI(vpi_get_cb_info)(handle, cb_data_p);
   auto sp = callback_info_from_raw(cb_data_p->user_data);
   if (sp) {
     cb_data_obj.attr("_vpi_callback_info_owner") = make_callback_info_owner(sp);
@@ -991,7 +1200,7 @@ inline void vpi_get_systf_info_wrap(nb::object object,
   vpiHandle handle = convert(object);
   p_vpi_systf_data systf_data_p =
       &nb::cast<s_vpi_systf_data &>(systf_data_obj);
-  vpi_get_systf_info(handle, systf_data_p);
+  SVUVM_VPI(vpi_get_systf_info)(handle, systf_data_p);
   auto sp = callback_info_from_raw(systf_data_p->user_data);
   if (sp) {
     systf_data_obj.attr("_vpi_callback_info_owner") =

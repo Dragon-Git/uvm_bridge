@@ -2,9 +2,7 @@
 #include "simulator_capabilities.h"
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <iostream>
-#include <libgen.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
@@ -13,8 +11,29 @@
 #include "bridge_error.h"
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 
-namespace nb = nanobind;
+// Platform-specific dynamic loading headers.
+// The dlsym/dlerror shim and RTLD_DEFAULT used below are defined once in
+// vpi_user_wrap.h (included a few lines further down).  That shim resolves
+// GetProcAddress against the host EXE instead of the illegal NULL handle, and
+// is shared by every dlsym() call in this TU.  Keep <windows.h> here so code
+// using HMODULE/MAX_PATH is valid even if VPI support is compiled out.
+#ifdef _WIN32
+  #include <windows.h>
+  #ifdef NO_VPI
+    // vpi_user_wrap.h (which owns the shared shim) is not included in a
+    // NO_VPI build; keep a local equivalent so the TCL probes below still
+    // compile.  Same corrected host-exe handle as the header's shim.
+    #define RTLD_DEFAULT ((void *)GetModuleHandle(NULL))
+    static void *dlsym(void *handle, const char *symbol) {
+      return (void *)GetProcAddress((HMODULE)handle, symbol);
+    }
+  #endif
+#else
+  #include <dlfcn.h>
+  #include <libgen.h>
+#endif
 
 // Own a heap array allocated for an s_vpi_arrayvalue union member with a
 // nanobind capsule, so it is freed when the Python wrapper dies (or when a
@@ -29,8 +48,17 @@ static nb::capsule make_array_owner(T *p) {
 
 // DPI 导出函数声明（供 SystemVerilog 调用）
 
+namespace nb = nanobind;
+
 #ifndef NO_VPI
 #include "vpi_user_wrap.h"
+
+// Resolve the host's vpi_get_vlog_info exactly once on first use.  POSIX keeps
+// the original static binding; Windows prefers the symbol exported by the
+// in-process Vtop.exe and falls back to the pyd's own stub when absent.
+static PLI_INT32 svuvm_get_vlog_info(p_vpi_vlog_info info) {
+  return SVUVM_VPI(vpi_get_vlog_info)(info);
+}
 
 // IEEE 1800-2023 Table 38-3: these formats store a NUL-terminated char* in
 // s_vpi_value.value.str. Used both to guard the .str getter and to clear a
@@ -51,7 +79,7 @@ inline Simulator detect() {
   // 首先尝试通过 VPI 获取仿真器信息
 #ifndef NO_VPI
   s_vpi_vlog_info info;
-  if (vpi_get_vlog_info(&info)) {
+  if (svuvm_get_vlog_info(&info)) {
     std::string product = info.product ? info.product : "";
     std::string version = info.version ? info.version : "";
 
@@ -125,21 +153,43 @@ int simulator_detect_code() { return simulator::detect_code(); }
 
 // 条件编译时仍然包含必要的头文件，但会在运行时选择使用
 
-template <typename Func> auto dpi_func_wrap(Func func) {
+// Shared implementation for both raw function pointers (blocklisted symbols
+// that must keep using the in-pyd stub) and svuvm_dpi_binding objects (the
+// normal case: host-resolved DPI export + stub fallback).
+template <typename Func, typename Fallback>
+auto dpi_func_wrap_impl(Func func, Fallback fallback, bool has_fallback) {
   // 使用 std::remove_pointer 去除函数指针的指针，获取函数类型
-  using FuncPointerType = std::decay_t<Func>;
+  using FuncPointerType = std::decay_t<Fallback>;
   using FuncType = std::remove_pointer_t<FuncPointerType>;
-  return std::function<FuncType>([func](auto &&...args) {
-    svSetScope(svGetScopeFromName("python_bridge_pkg"));
-    // A suspendable DPI export task hands control back to the Verilator
-    // scheduler (VlDpiCall::stopWorker) and blocks this worker until the SV
-    // task finishes. While the scheduler is running it may start another
-    // imported task on a different worker, which needs the GIL to enter
-    // Python. Release the GIL across the DPI call so those workers cannot
-    // deadlock on it; it is re-acquired before nanobind converts the result.
-    nb::gil_scoped_release no_gil;
-    return func(std::forward<decltype(args)>(args)...);
-  });
+  return std::function<FuncType>(
+      [func, fallback, has_fallback](auto &&...args) {
+        // Scope first: Verilator DPI exports abort with VL_FATAL_MT when no
+        // scope is installed. If the host cannot supply one, call the stub.
+        // Destruction order is reverse: GIL re-acquire, then scope restore.
+        const svScope saved = svuvm_dpi_scope_enter();
+        svuvm_dpi_scope_restore restore(saved);
+        // A suspendable DPI export task hands control back to the Verilator
+        // scheduler (VlDpiCall::stopWorker) and blocks this worker until the SV
+        // task finishes. While the scheduler is running it may start another
+        // imported task on a different worker, which needs the GIL to enter
+        // Python. Release the GIL across the DPI call so those workers cannot
+        // deadlock on it; it is re-acquired before nanobind converts the result.
+        nb::gil_scoped_release no_gil;
+        if (has_fallback && !svuvm_dpi_scope_ok(saved)) {
+          return fallback(std::forward<decltype(args)>(args)...);
+        }
+        return func(std::forward<decltype(args)>(args)...);
+      });
+}
+
+template <typename Func>
+auto dpi_func_wrap(Func func) {
+  return dpi_func_wrap_impl(func, func, false);
+}
+
+template <auto Fn>
+auto dpi_func_wrap(svuvm_dpi_binding<Fn> binding) {
+  return dpi_func_wrap_impl(binding, binding.fallback, true);
 }
 
 extern "C" {
@@ -158,6 +208,66 @@ void wrap_walk_level(int lvl, std::vector<std::string> args, int cmd) {
 
 } // extern "C"
 
+// Report path resolver. Windows cannot use the pyd's m_uvm_report_dpi: it is
+// statically bound to the no-op stub in dpi_stub.c. Prefer the real UVM report
+// export m__uvm_report_dpi (scope uvm_pkg), then the UVM 1.x compatibility
+// export svuvm_report_dpi (scope python_bridge_pkg), then the in-pyd stub.
+// POSIX keeps the original static m_uvm_report_dpi call (ELF interposition
+// already selects the host implementation) and does no symbol probing.
+using svuvm_report_fn = void (*)(int, const char *, const char *, int,
+                                 const char *, int);
+
+struct svuvm_report_target {
+  svuvm_report_fn fn = nullptr;
+  const char *const *scopes = nullptr;
+  std::size_t scope_count = 0;
+};
+
+#ifdef _WIN32
+static std::pair<svuvm_report_target, svuvm_report_target>
+svuvm_report_targets_get() {
+  static const char *const uvm_scopes[] = {"uvm_pkg", "uvm_pkg::"};
+  static const char *const bridge_scopes[] = {"python_bridge_pkg",
+                                              "python_bridge_pkg::"};
+  static const auto targets = std::make_pair(
+      svuvm_report_target{
+          svuvm_vpi_resolve<svuvm_report_fn>("m__uvm_report_dpi", nullptr),
+          uvm_scopes, 2},
+      svuvm_report_target{
+          svuvm_vpi_resolve<svuvm_report_fn>("svuvm_report_dpi", nullptr),
+          bridge_scopes, 2});
+  return targets;
+}
+#endif
+
+static void svuvm_report_dispatch(int severity, const char *id,
+                                  const char *message, int verbosity,
+                                  const char *file, int linenum) {
+#ifdef _WIN32
+  const auto targets = svuvm_report_targets_get();
+  const svuvm_report_target *candidates[] = {&targets.first, &targets.second};
+  for (const svuvm_report_target *target : candidates) {
+    if (target->fn == nullptr) {
+      continue;
+    }
+    const svScope saved =
+        svuvm_dpi_scope_enter(target->scopes, target->scope_count);
+    if (!svuvm_dpi_scope_ok(saved)) {
+      continue;
+    }
+    {
+      svuvm_dpi_scope_restore restore(saved);
+      target->fn(severity, id, message, verbosity, file, linenum);
+    }
+    return;
+  }
+#endif
+  // In-pyd stub fallback (and the unchanged POSIX path).
+  m_uvm_report_dpi(severity, const_cast<char *>(id),
+                   const_cast<char *>(message), verbosity,
+                   const_cast<char *>(file), linenum);
+}
+
 void wrap_uvm_report(const char *message, int verbosity, int severity) {
   try {
     nb::object inspect = nb::module_::import_("inspect");
@@ -173,30 +283,31 @@ void wrap_uvm_report(const char *message, int verbosity, int severity) {
       // Explicitly clear the frame reference to break reference cycles
       current_frame = nb::none();
 
-      m_uvm_report_dpi(severity, const_cast<char *>(funcname.c_str()),
-                       const_cast<char *>(message), verbosity,
-                       const_cast<char *>(filename.c_str()), lineno);
+      svuvm_report_dispatch(severity, funcname.c_str(), message, verbosity,
+                            filename.c_str(), lineno);
     } else {
       std::cout << "currentframe is not available!" << std::endl;
     }
   } catch (const std::exception &e) {
     std::cerr << "Error in wrap_uvm_report: " << e.what() << std::endl;
     // Fallback to basic reporting without frame info
-    m_uvm_report_dpi(severity, const_cast<char *>("unknown_function"),
-                     const_cast<char *>(message), verbosity,
-                     const_cast<char *>("unknown_file"), 0);
+    svuvm_report_dispatch(severity, "unknown_function", message, verbosity,
+                          "unknown_file", 0);
   }
 }
 
 int wrap_read_reg(const char *name) {
-  int data;
-  read_reg(const_cast<char *>(name), &data);
+  int data = 0;
+  // Resolve the real DPI export inside the wrapper: the Python binding keeps
+  // this C++ wrapper (not the DPI symbol itself) as its target. POSIX resolves
+  // to the original static function; Windows falls back to the pyd stub.
+  SVUVM_DPI(read_reg)(const_cast<char *>(name), &data);
   return data;
 }
 
 int wrap_mirror_reg(const char *name, int check) {
-  int data;
-  mirror_reg(const_cast<char *>(name), check, &data);
+  int data = 0;
+  SVUVM_DPI(mirror_reg)(const_cast<char *>(name), check, &data);
   return data;
 }
 
@@ -908,7 +1019,7 @@ NB_MODULE(_svuvm, m) {
   nb::class_<s_vpi_vlog_info>(vpi, "VpiVlogInfo")
       .def(nb::new_([]() -> s_vpi_vlog_info * {
         s_vpi_vlog_info *info = new s_vpi_vlog_info();
-        vpi_get_vlog_info(info);
+        svuvm_get_vlog_info(info);
         return info;
       }))
       .def_prop_ro("argc", [](s_vpi_vlog_info &o) { return o.argc; })
@@ -933,7 +1044,7 @@ NB_MODULE(_svuvm, m) {
       .def(nb::new_([]() -> s_vpi_error_info * {
         s_vpi_error_info *info = new s_vpi_error_info();
         std::memset(info, 0, sizeof(s_vpi_error_info));
-        vpi_chk_error(info);
+        SVUVM_VPI(vpi_chk_error)(info);
         return info;
       }))
       .def_rw("state", &s_vpi_error_info::state)
@@ -1092,33 +1203,33 @@ NB_MODULE(_svuvm, m) {
   vpi.def("vpi_get_systf_info", &vpi_get_systf_info_wrap, nb::arg("object"),
           nb::arg("systf_data_p"), "Get system task/function information.");
 
-  vpi.def("vpi_handle_by_name", vpi_func_wrap(vpi_handle_by_name),
+  vpi.def("vpi_handle_by_name", vpi_func_wrap(SVUVM_VPI(vpi_handle_by_name)),
           nb::arg("name"), nb::arg("scope") = nb::none(),
           "Get a handle by name.");
 
-  vpi.def("vpi_handle_by_index", vpi_func_wrap(vpi_handle_by_index),
+  vpi.def("vpi_handle_by_index", vpi_func_wrap(SVUVM_VPI(vpi_handle_by_index)),
           nb::arg("object"), nb::arg("indx"), "Get a handle by index.");
 
-  vpi.def("vpi_handle", vpi_func_wrap(vpi_handle), nb::arg("type"),
+  vpi.def("vpi_handle", vpi_func_wrap(SVUVM_VPI(vpi_handle)), nb::arg("type"),
           nb::arg("refHandle"),
           "Get a handle for a specific type and reference handle.");
 
   vpi.def("vpi_handle_multi", &vpi_handle_multi_wrap,
           "Get a handle for multiple reference handles.");
 
-  vpi.def("vpi_iterate", vpi_func_wrap(vpi_iterate), nb::arg("type"),
+  vpi.def("vpi_iterate", vpi_func_wrap(SVUVM_VPI(vpi_iterate)), nb::arg("type"),
           nb::arg("refHandle"), "Iterate over objects of a specific type.");
 
-  vpi.def("vpi_scan", vpi_func_wrap(vpi_scan), nb::arg("iterator"),
+  vpi.def("vpi_scan", vpi_func_wrap(SVUVM_VPI(vpi_scan)), nb::arg("iterator"),
           "Scan an iterator.");
 
-  vpi.def("vpi_get", vpi_func_wrap(vpi_get), nb::arg("property"),
+  vpi.def("vpi_get", vpi_func_wrap(SVUVM_VPI(vpi_get)), nb::arg("property"),
           nb::arg("object"), "Get a property value.");
 
-  vpi.def("vpi_get64", vpi_func_wrap(vpi_get64), nb::arg("property"),
+  vpi.def("vpi_get64", vpi_func_wrap(SVUVM_VPI(vpi_get64)), nb::arg("property"),
           nb::arg("object"), "Get a 64-bit property value.");
 
-  vpi.def("vpi_get_str", vpi_func_wrap(vpi_get_str), nb::arg("property"),
+  vpi.def("vpi_get_str", vpi_func_wrap(SVUVM_VPI(vpi_get_str)), nb::arg("property"),
           nb::arg("object"), "Get a string property value.");
 
   vpi.def("vpi_get_delays", &vpi_get_delays_wrap, nb::arg("object"),
@@ -1153,10 +1264,10 @@ NB_MODULE(_svuvm, m) {
   vpi.def("vpi_get_time", &vpi_get_time_wrap, nb::arg("object").none(),
           nb::arg("time_p"), "Get time for an object.");
 
-  vpi.def("vpi_mcd_open", vpi_func_wrap(vpi_mcd_open), nb::arg("fileName"),
+  vpi.def("vpi_mcd_open", vpi_func_wrap(SVUVM_VPI(vpi_mcd_open)), nb::arg("fileName"),
           "Open a multichannel description file.");
 
-  vpi.def("vpi_mcd_close", &vpi_mcd_close, nb::arg("mcd"),
+  vpi.def("vpi_mcd_close", vpi_func_wrap(SVUVM_VPI(vpi_mcd_close)), nb::arg("mcd"),
           "Close a multichannel description file.");
 
   vpi.def("vpi_mcd_name", &vpi_mcd_name, nb::arg("cd"),
@@ -1167,7 +1278,7 @@ NB_MODULE(_svuvm, m) {
 
   vpi.def("vpi_printf", &vpi_printf_wrap, "Print to standard output.");
 
-  vpi.def("vpi_compare_objects", vpi_func_wrap(vpi_compare_objects),
+  vpi.def("vpi_compare_objects", vpi_func_wrap(SVUVM_VPI(vpi_compare_objects)),
           nb::arg("object1"), nb::arg("object2"), "Compare two objects.");
 
   // Dedicated wrappers also drop the vpi_put_userdata keep-alive for the
@@ -1197,9 +1308,9 @@ NB_MODULE(_svuvm, m) {
   vpi.def("vpi_put_userdata", &vpi_put_userdata_wrap, nb::arg("obj"),
           nb::arg("userdata").none(), "Put user data.");
 
-  vpi.def("vpi_flush", &vpi_flush, "Flush output.");
+  vpi.def("vpi_flush", vpi_func_wrap(SVUVM_VPI(vpi_flush)), "Flush output.");
 
-  vpi.def("vpi_mcd_flush", &vpi_mcd_flush, nb::arg("mcd"),
+  vpi.def("vpi_mcd_flush", vpi_func_wrap(SVUVM_VPI(vpi_mcd_flush)), nb::arg("mcd"),
           "Flush a multichannel description file.");
 
   vpi.def("vpi_control", &vpi_control_wrap, "Control simulator operations.");
@@ -1238,9 +1349,7 @@ NB_MODULE(_svuvm, m) {
       "uvm_report",
       [](int severity, const char *id, const char *message, int verbosity,
          const char *file, int linenum) {
-        m_uvm_report_dpi(severity, const_cast<char *>(id),
-                         const_cast<char *>(message), verbosity,
-                         const_cast<char *>(file), linenum);
+        svuvm_report_dispatch(severity, id, message, verbosity, file, linenum);
       },
       "report function", nb::arg("severity"), nb::arg("id"), nb::arg("message"),
       nb::arg("verbosity"), nb::arg("file"), nb::arg("linenum"));
@@ -1251,14 +1360,14 @@ NB_MODULE(_svuvm, m) {
   m.def(
       "uvm_hdl_check_path",
       [](const char *path) {
-        return uvm_hdl_check_path(const_cast<char *>(path));
+        return SVUVM_DPI(uvm_hdl_check_path)(const_cast<char *>(path));
       },
       "Check if a path exists in the HDL model.", nb::arg("path"));
 
   m.def(
       "uvm_hdl_read",
       [](const char *path, p_vpi_vecval value) {
-        return uvm_hdl_read(const_cast<char *>(path), value);
+        return SVUVM_DPI(uvm_hdl_read)(const_cast<char *>(path), value);
       },
       "Read data from a path in the HDL model.", nb::arg("path"),
       nb::arg("value"));
@@ -1266,7 +1375,7 @@ NB_MODULE(_svuvm, m) {
   m.def(
       "uvm_hdl_deposit",
       [](const char *path, p_vpi_vecval value) {
-        return uvm_hdl_deposit(const_cast<char *>(path), value);
+        return SVUVM_DPI(uvm_hdl_deposit)(const_cast<char *>(path), value);
       },
       "Deposit data at a path in the HDL model.", nb::arg("path"),
       nb::arg("value"));
@@ -1274,7 +1383,7 @@ NB_MODULE(_svuvm, m) {
   m.def(
       "uvm_hdl_force",
       [](const char *path, p_vpi_vecval value) {
-        return uvm_hdl_force(const_cast<char *>(path), value);
+        return SVUVM_DPI(uvm_hdl_force)(const_cast<char *>(path), value);
       },
       "Force a value at a path in the HDL model.", nb::arg("path"),
       nb::arg("value"));
@@ -1282,7 +1391,7 @@ NB_MODULE(_svuvm, m) {
   m.def(
       "uvm_hdl_release_and_read",
       [](const char *path, p_vpi_vecval value) {
-        return uvm_hdl_release_and_read(const_cast<char *>(path), value);
+        return SVUVM_DPI(uvm_hdl_release_and_read)(const_cast<char *>(path), value);
       },
       "Release and read data from a path in the HDL model.", nb::arg("path"),
       nb::arg("value"));
@@ -1290,7 +1399,7 @@ NB_MODULE(_svuvm, m) {
   m.def(
       "uvm_hdl_release",
       [](const char *path) {
-        return uvm_hdl_release(const_cast<char *>(path));
+        return SVUVM_DPI(uvm_hdl_release)(const_cast<char *>(path));
       },
       "Release a path in the HDL model.", nb::arg("path"));
 
@@ -1334,27 +1443,27 @@ NB_MODULE(_svuvm, m) {
         nb::arg("message"), nb::arg("verbosity") = M_UVM_NONE,
         nb::arg("severity") = M_UVM_FATAL);
 
-  m.def("print_factory", dpi_func_wrap(print_factory),
+  m.def("print_factory", dpi_func_wrap(SVUVM_DPI(print_factory)),
         "Prints factory information.", nb::arg("all_types") = 1);
 
-  m.def("set_factory_inst_override", dpi_func_wrap(set_factory_inst_override),
+  m.def("set_factory_inst_override", dpi_func_wrap(SVUVM_DPI(set_factory_inst_override)),
         "Sets an instance override in the factory.",
         nb::arg("original_type_name"), nb::arg("override_type_name"),
         nb::arg("full_inst_path"));
 
-  m.def("set_factory_type_override", dpi_func_wrap(set_factory_type_override),
+  m.def("set_factory_type_override", dpi_func_wrap(SVUVM_DPI(set_factory_type_override)),
         "Sets a type override in the factory.", nb::arg("original_type_name"),
         nb::arg("override_type_name"), nb::arg("replace") = (unsigned char)1);
 
-  m.def("debug_factory_create", dpi_func_wrap(debug_factory_create),
+  m.def("debug_factory_create", dpi_func_wrap(SVUVM_DPI(debug_factory_create)),
         "Debugs the creation of a factory object.", nb::arg("requested_type"),
         nb::arg("context") = "");
 
-  m.def("create_object_by_name", dpi_func_wrap(create_object_by_name),
+  m.def("create_object_by_name", dpi_func_wrap(SVUVM_DPI(create_object_by_name)),
         "create a uvm object.", nb::arg("requested_type"),
         nb::arg("context") = "", nb::arg("name") = "");
 
-  m.def("create_component_by_name", dpi_func_wrap(create_component_by_name),
+  m.def("create_component_by_name", dpi_func_wrap(SVUVM_DPI(create_component_by_name)),
         "create a uvm object.", nb::arg("requested_type"),
         nb::arg("context") = "", nb::arg("name") = "");
 
@@ -1363,204 +1472,204 @@ NB_MODULE(_svuvm, m) {
         nb::arg("requested_type"), nb::arg("context"),
         nb::arg("override_type_name"));
 
-  m.def("print_topology", dpi_func_wrap(print_topology), "Prints the topology.",
+  m.def("print_topology", dpi_func_wrap(SVUVM_DPI(print_topology)), "Prints the topology.",
         nb::arg("context") = "");
 
-  m.def("set_timeout", dpi_func_wrap(set_timeout), "Set the timeout value.",
+  m.def("set_timeout", dpi_func_wrap(SVUVM_DPI(set_timeout)), "Set the timeout value.",
         nb::arg("timeout"), nb::arg("overridable") = 1);
 
-  m.def("set_finish_on_completion", dpi_func_wrap(set_finish_on_completion),
+  m.def("set_finish_on_completion", dpi_func_wrap(SVUVM_DPI(set_finish_on_completion)),
         "if set 1, then $finish is called after phasing completes.",
         nb::arg("f") = 1);
 
-  m.def("uvm_objection_op", dpi_func_wrap(uvm_objection_op), "uvm_objection_op",
+  m.def("uvm_objection_op", dpi_func_wrap(SVUVM_DPI(uvm_objection_op)), "uvm_objection_op",
         nb::arg("op"), nb::arg("name"), nb::arg("contxt"),
         nb::arg("description"), nb::arg("delta") = 0);
 
   // --- objection / phase / topology (high priority) ---
-  m.def("set_drain_time", dpi_func_wrap(set_drain_time),
+  m.def("set_drain_time", dpi_func_wrap(SVUVM_DPI(set_drain_time)),
         "Set the drain time (in ns) for a phase.", nb::arg("drain_ns"));
 
-  m.def("get_drain_time", dpi_func_wrap(get_drain_time),
+  m.def("get_drain_time", dpi_func_wrap(SVUVM_DPI(get_drain_time)),
         "Get the drain time (in ns) for a phase.");
 
-  m.def("get_objection_count", dpi_func_wrap(get_objection_count),
+  m.def("get_objection_count", dpi_func_wrap(SVUVM_DPI(get_objection_count)),
         "Get the objection count raised by a specific component.",
         nb::arg("phase_name"), nb::arg("contxt") = "");
 
-  m.def("get_objection_total", dpi_func_wrap(get_objection_total),
+  m.def("get_objection_total", dpi_func_wrap(SVUVM_DPI(get_objection_total)),
         "Get the total objection count (including hierarchical propagation).",
         nb::arg("phase_name"), nb::arg("contxt") = "");
 
-  m.def("display_objections", dpi_func_wrap(display_objections),
+  m.def("display_objections", dpi_func_wrap(SVUVM_DPI(display_objections)),
         "Print all current objectors (useful when simulation hangs).",
         nb::arg("phase_name") = "run", nb::arg("contxt") = "");
 
-  m.def("get_current_phase_name", dpi_func_wrap(get_current_phase_name),
+  m.def("get_current_phase_name", dpi_func_wrap(SVUVM_DPI(get_current_phase_name)),
         "Return the name of the currently executing phase.");
 
-  m.def("get_phase_state", dpi_func_wrap(get_phase_state),
+  m.def("get_phase_state", dpi_func_wrap(SVUVM_DPI(get_phase_state)),
         "Return the integer state of a phase (-1=unknown, see UVM_PHASE_*).",
         nb::arg("phase_name"));
 
-  m.def("get_phase_state_name", dpi_func_wrap(get_phase_state_name),
+  m.def("get_phase_state_name", dpi_func_wrap(SVUVM_DPI(get_phase_state_name)),
         "Return the human-readable state name of a phase.",
         nb::arg("phase_name"));
 
-  m.def("phase_jump", dpi_func_wrap(phase_jump),
+  m.def("phase_jump", dpi_func_wrap(SVUVM_DPI(phase_jump)),
         "Jump to a target phase from the currently executing phase.",
         nb::arg("phase_name"));
 
   // --- component / topology ---
-  m.def("component_get_num_children", dpi_func_wrap(component_get_num_children),
+  m.def("component_get_num_children", dpi_func_wrap(SVUVM_DPI(component_get_num_children)),
         "Get the number of children of a component.", nb::arg("contxt") = "");
 
-  m.def("component_get_child_name", dpi_func_wrap(component_get_child_name),
+  m.def("component_get_child_name", dpi_func_wrap(SVUVM_DPI(component_get_child_name)),
         "Get the name of the idx-th child of a component.", nb::arg("contxt"),
         nb::arg("idx"));
 
-  m.def("component_get_parent", dpi_func_wrap(component_get_parent),
+  m.def("component_get_parent", dpi_func_wrap(SVUVM_DPI(component_get_parent)),
         "Get the full path of a component's parent.", nb::arg("contxt"));
 
-  m.def("component_get_type_name", dpi_func_wrap(component_get_type_name),
+  m.def("component_get_type_name", dpi_func_wrap(SVUVM_DPI(component_get_type_name)),
         "Get the UVM type name of a component.", nb::arg("contxt"));
 
-  m.def("component_sprint", dpi_func_wrap(component_sprint),
+  m.def("component_sprint", dpi_func_wrap(SVUVM_DPI(component_sprint)),
         "Return the sprint() string of a component.", nb::arg("contxt") = "");
 
-  m.def("uvm_top_sprint", dpi_func_wrap(uvm_top_sprint),
+  m.def("uvm_top_sprint", dpi_func_wrap(SVUVM_DPI(uvm_top_sprint)),
         "Return the sprint() string of the entire uvm_root.");
 
   // --- factory query ---
-  m.def("is_type_registered", dpi_func_wrap(is_type_registered),
+  m.def("is_type_registered", dpi_func_wrap(SVUVM_DPI(is_type_registered)),
         "Check if a type name is registered in the UVM factory.",
         nb::arg("type_name"));
 
-  m.def("dbg_print", dpi_func_wrap(dbg_print), "Prints the object.",
+  m.def("dbg_print", dpi_func_wrap(SVUVM_DPI(dbg_print)), "Prints the object.",
         nb::arg("name") = "");
 
-  m.def("tlm_connect", dpi_func_wrap(tlm_connect), "Connects two TLM ports.",
+  m.def("tlm_connect", dpi_func_wrap(SVUVM_DPI(tlm_connect)), "Connects two TLM ports.",
         nb::arg("src"), nb::arg("dst"));
 
   // uvm event
-  m.def("wait_on", dpi_func_wrap(wait_on), "Wait until the signal is on",
+  m.def("wait_on", dpi_func_wrap(SVUVM_DPI(wait_on)), "Wait until the signal is on",
         nb::arg("ev_name"), nb::arg("delta") = 0);
-  m.def("wait_off", dpi_func_wrap(wait_off), "Wait until the signal is off",
+  m.def("wait_off", dpi_func_wrap(SVUVM_DPI(wait_off)), "Wait until the signal is off",
         nb::arg("ev_name"), nb::arg("delta") = 0);
-  m.def("wait_trigger", dpi_func_wrap(wait_trigger),
+  m.def("wait_trigger", dpi_func_wrap(SVUVM_DPI(wait_trigger)),
         "Wait for the trigger event", nb::arg("ev_name"));
-  m.def("wait_ptrigger", dpi_func_wrap(wait_ptrigger),
+  m.def("wait_ptrigger", dpi_func_wrap(SVUVM_DPI(wait_ptrigger)),
         "Wait for the positive trigger event", nb::arg("ev_name"));
-  m.def("get_trigger_time", dpi_func_wrap(get_trigger_time),
+  m.def("get_trigger_time", dpi_func_wrap(SVUVM_DPI(get_trigger_time)),
         "Get the time of the last trigger event", nb::arg("ev_name"));
-  m.def("is_on", dpi_func_wrap(is_on), "Check if the signal is on",
+  m.def("is_on", dpi_func_wrap(SVUVM_DPI(is_on)), "Check if the signal is on",
         nb::arg("ev_name"));
-  m.def("is_off", dpi_func_wrap(is_off), "Check if the signal is off",
+  m.def("is_off", dpi_func_wrap(SVUVM_DPI(is_off)), "Check if the signal is off",
         nb::arg("ev_name"));
-  m.def("ev_reset", dpi_func_wrap(reset), "Reset the signal state",
+  m.def("ev_reset", dpi_func_wrap(SVUVM_DPI(reset)), "Reset the signal state",
         nb::arg("ev_name"), nb::arg("wakeup") = 0);
-  m.def("cancel", dpi_func_wrap(cancel), "Cancel the current wait operation",
+  m.def("cancel", dpi_func_wrap(SVUVM_DPI(cancel)), "Cancel the current wait operation",
         nb::arg("ev_name"));
-  m.def("get_num_waiters", dpi_func_wrap(get_num_waiters),
+  m.def("get_num_waiters", dpi_func_wrap(SVUVM_DPI(get_num_waiters)),
         "Get the number of waiters", nb::arg("ev_name"));
-  m.def("trigger", dpi_func_wrap(trigger), "Trigger the event",
+  m.def("trigger", dpi_func_wrap(SVUVM_DPI(trigger)), "Trigger the event",
         nb::arg("ev_name"));
   // config db
-  m.def("set_config_int", dpi_func_wrap(set_config_uint64_t),
+  m.def("set_config_int", dpi_func_wrap(SVUVM_DPI(set_config_uint64_t)),
         "Set integer configuration in the UVM environment");
-  m.def("get_config_int", dpi_func_wrap(get_config_uint64_t),
+  m.def("get_config_int", dpi_func_wrap(SVUVM_DPI(get_config_uint64_t)),
         "Get integer configuration from the UVM environment");
-  m.def("set_config_real", dpi_func_wrap(set_config_double),
+  m.def("set_config_real", dpi_func_wrap(SVUVM_DPI(set_config_double)),
         "Set real(double) configuration in the UVM environment");
-  m.def("get_config_real", dpi_func_wrap(get_config_double),
+  m.def("get_config_real", dpi_func_wrap(SVUVM_DPI(get_config_double)),
         "Get real(double) configuration from the UVM environment");
-  m.def("set_config_string", dpi_func_wrap(set_config_string),
+  m.def("set_config_string", dpi_func_wrap(SVUVM_DPI(set_config_string)),
         "Set string configuration in the UVM environment");
-  m.def("get_config_string", dpi_func_wrap(get_config_string),
+  m.def("get_config_string", dpi_func_wrap(SVUVM_DPI(get_config_string)),
         "Get string configuration from the UVM environment");
-  m.def("config_db_trace_on", dpi_func_wrap(config_db_trace_on),
+  m.def("config_db_trace_on", dpi_func_wrap(SVUVM_DPI(config_db_trace_on)),
         "Enable configuration database tracing");
-  m.def("config_db_trace_off", dpi_func_wrap(config_db_trace_off),
+  m.def("config_db_trace_off", dpi_func_wrap(SVUVM_DPI(config_db_trace_off)),
         "Disable configuration database tracing");
   // 报告相关函数绑定
-  m.def("get_report_verbosity_level", dpi_func_wrap(get_report_verbosity_level),
+  m.def("get_report_verbosity_level", dpi_func_wrap(SVUVM_DPI(get_report_verbosity_level)),
         "Get the verbosity level for a given severity and id");
   m.def("get_report_max_verbosity_level",
-        dpi_func_wrap(get_report_max_verbosity_level),
+        dpi_func_wrap(SVUVM_DPI(get_report_max_verbosity_level)),
         "Get the maximum verbosity level");
-  m.def("set_report_verbosity_level", dpi_func_wrap(set_report_verbosity_level),
+  m.def("set_report_verbosity_level", dpi_func_wrap(SVUVM_DPI(set_report_verbosity_level)),
         "Set the verbosity level for a given context");
-  m.def("set_report_id_verbosity", dpi_func_wrap(set_report_id_verbosity),
+  m.def("set_report_id_verbosity", dpi_func_wrap(SVUVM_DPI(set_report_id_verbosity)),
         "Set the verbosity level for a given id");
   m.def("set_report_severity_id_verbosity",
-        dpi_func_wrap(set_report_severity_id_verbosity),
+        dpi_func_wrap(SVUVM_DPI(set_report_severity_id_verbosity)),
         "Set the verbosity level for a given severity and id");
-  m.def("get_report_action", dpi_func_wrap(get_report_action),
+  m.def("get_report_action", dpi_func_wrap(SVUVM_DPI(get_report_action)),
         "Get the action for a given severity and id");
-  m.def("set_report_severity_action", dpi_func_wrap(set_report_severity_action),
+  m.def("set_report_severity_action", dpi_func_wrap(SVUVM_DPI(set_report_severity_action)),
         "Set the action for a given severity");
-  m.def("set_report_id_action", dpi_func_wrap(set_report_id_action),
+  m.def("set_report_id_action", dpi_func_wrap(SVUVM_DPI(set_report_id_action)),
         "Set the action for a given id");
   m.def("set_report_severity_id_action",
-        dpi_func_wrap(set_report_severity_id_action),
+        dpi_func_wrap(SVUVM_DPI(set_report_severity_id_action)),
         "Set the action for a given severity and id");
   m.def("set_report_severity_override",
-        dpi_func_wrap(set_report_severity_override),
+        dpi_func_wrap(SVUVM_DPI(set_report_severity_override)),
         "Set the severity override for a given context");
   m.def("set_report_severity_id_override",
-        dpi_func_wrap(set_report_severity_id_override),
+        dpi_func_wrap(SVUVM_DPI(set_report_severity_id_override)),
         "Set the severity override for a given id");
   // 报告服务相关函数绑定
-  m.def("set_max_quit_count", dpi_func_wrap(set_max_quit_count),
+  m.def("set_max_quit_count", dpi_func_wrap(SVUVM_DPI(set_max_quit_count)),
         "Sets the maximum quit count for the report server.", nb::arg("count"),
         nb::arg("overridable") = 1);
-  m.def("get_max_quit_count", dpi_func_wrap(get_max_quit_count),
+  m.def("get_max_quit_count", dpi_func_wrap(SVUVM_DPI(get_max_quit_count)),
         "Gets the maximum quit count from the report server.");
-  m.def("set_quit_count", dpi_func_wrap(set_quit_count),
+  m.def("set_quit_count", dpi_func_wrap(SVUVM_DPI(set_quit_count)),
         "Sets the current quit count in the report server.",
         nb::arg("quit_count"));
-  m.def("get_quit_count", dpi_func_wrap(get_quit_count),
+  m.def("get_quit_count", dpi_func_wrap(SVUVM_DPI(get_quit_count)),
         "Gets the current quit count from the report server.");
-  m.def("set_severity_count", dpi_func_wrap(set_severity_count),
+  m.def("set_severity_count", dpi_func_wrap(SVUVM_DPI(set_severity_count)),
         "Sets the count for a specific severity level.", nb::arg("severity"),
         nb::arg("count"));
-  m.def("get_severity_count", dpi_func_wrap(get_severity_count),
+  m.def("get_severity_count", dpi_func_wrap(SVUVM_DPI(get_severity_count)),
         "Gets the count for a specific severity level.", nb::arg("severity"));
-  m.def("set_id_count", dpi_func_wrap(set_id_count),
+  m.def("set_id_count", dpi_func_wrap(SVUVM_DPI(set_id_count)),
         "Sets the count for a specific message ID.", nb::arg("id"),
         nb::arg("count"));
-  m.def("get_id_count", dpi_func_wrap(get_id_count),
+  m.def("get_id_count", dpi_func_wrap(SVUVM_DPI(get_id_count)),
         "Gets the count for a specific message ID.", nb::arg("id"));
-  m.def("print_report_server", dpi_func_wrap(print_report_server),
+  m.def("print_report_server", dpi_func_wrap(SVUVM_DPI(print_report_server)),
         "Prints the current report server information.");
-  m.def("report_summarize", dpi_func_wrap(report_summarize),
+  m.def("report_summarize", dpi_func_wrap(SVUVM_DPI(report_summarize)),
         "Generates a summary of all reports.");
   // 寄存器相关函数绑定
-  m.def("write_reg", dpi_func_wrap(write_reg), "write register");
+  m.def("write_reg", dpi_func_wrap(SVUVM_DPI(write_reg)), "write register");
   m.def("read_reg", dpi_func_wrap(wrap_read_reg),
         "read register"); // 注意：wrap_read_reg 已经是函数包装
-  m.def("check_reg", dpi_func_wrap(check_reg), "check register",
+  m.def("check_reg", dpi_func_wrap(SVUVM_DPI(check_reg)), "check register",
         nb::arg("name"), nb::arg("data") = 0, nb::arg("predict") = 0);
 
   // --- register model extended APIs ---
-  m.def("set_top_reg_block_by_path", dpi_func_wrap(set_top_reg_block_by_path),
+  m.def("set_top_reg_block_by_path", dpi_func_wrap(SVUVM_DPI(set_top_reg_block_by_path)),
         "Set the top-level register block by its UVM component path.",
         nb::arg("block_path"));
 
-  m.def("get_reg_mirrored_value", dpi_func_wrap(get_reg_mirrored_value),
+  m.def("get_reg_mirrored_value", dpi_func_wrap(SVUVM_DPI(get_reg_mirrored_value)),
         "Get the mirrored (last-read) value of a register.", nb::arg("name"));
 
-  m.def("get_reg_desired_value", dpi_func_wrap(get_reg_desired_value),
+  m.def("get_reg_desired_value", dpi_func_wrap(SVUVM_DPI(get_reg_desired_value)),
         "Get the desired (next-write) value of a register.", nb::arg("name"));
 
-  m.def("get_reg_address", dpi_func_wrap(get_reg_address),
+  m.def("get_reg_address", dpi_func_wrap(SVUVM_DPI(get_reg_address)),
         "Get the bus address of a register.", nb::arg("name"));
 
-  m.def("reset_reg", dpi_func_wrap(reset_reg),
+  m.def("reset_reg", dpi_func_wrap(SVUVM_DPI(reset_reg)),
         "Reset a register model to its reset value (kind: HARD|SOFT).",
         nb::arg("name"), nb::arg("kind") = "HARD");
 
-  m.def("predict_reg", dpi_func_wrap(predict_reg),
+  m.def("predict_reg", dpi_func_wrap(SVUVM_DPI(predict_reg)),
         "Directly predict a register's mirrored value without bus access.",
         nb::arg("name"), nb::arg("data"), nb::arg("kind") = "DEFAULT");
 
@@ -1569,119 +1678,119 @@ NB_MODULE(_svuvm, m) {
       "Read and update the mirrored value; optionally check against expected.",
       nb::arg("name"), nb::arg("check") = 0);
 
-  m.def("get_reg_names", dpi_func_wrap(get_reg_names),
+  m.def("get_reg_names", dpi_func_wrap(SVUVM_DPI(get_reg_names)),
         "Return a comma-separated list of register names in a block.",
         nb::arg("block_path") = "");
 
-  m.def("get_block_names", dpi_func_wrap(get_block_names),
+  m.def("get_block_names", dpi_func_wrap(SVUVM_DPI(get_block_names)),
         "Return a comma-separated list of sub-block names in a block.",
         nb::arg("block_path") = "");
 
-  m.def("get_reg_field_names", dpi_func_wrap(get_reg_field_names),
+  m.def("get_reg_field_names", dpi_func_wrap(SVUVM_DPI(get_reg_field_names)),
         "Return a comma-separated list of field names in a register.",
         nb::arg("reg_name"));
 
-  m.def("read_field_by_name", dpi_func_wrap(read_field_by_name),
+  m.def("read_field_by_name", dpi_func_wrap(SVUVM_DPI(read_field_by_name)),
         "Get the mirrored value of a named field in a register.",
         nb::arg("reg_name"), nb::arg("field_name"));
 
-  m.def("write_field_by_name", dpi_func_wrap(write_field_by_name),
+  m.def("write_field_by_name", dpi_func_wrap(SVUVM_DPI(write_field_by_name)),
         "Direct-predict a named field in a register (does NOT write to bus).",
         nb::arg("reg_name"), nb::arg("field_name"), nb::arg("data"));
 
-  m.def("reg_block_sprint", dpi_func_wrap(reg_block_sprint),
+  m.def("reg_block_sprint", dpi_func_wrap(SVUVM_DPI(reg_block_sprint)),
         "Return the sprint() string of a register block.",
         nb::arg("block_path") = "");
 
   // --- config db extended ---
-  m.def("config_db_exists", dpi_func_wrap(config_db_exists),
+  m.def("config_db_exists", dpi_func_wrap(SVUVM_DPI(config_db_exists)),
         "Check if a config_db entry exists (0=no, 1=int, 2=string, 3=real).",
         nb::arg("contxt"), nb::arg("inst_name"), nb::arg("field_name"));
 
   // --- sequencer query ---
-  m.def("start_seq", dpi_func_wrap(start_seq), "start seq on sqr",
+  m.def("start_seq", dpi_func_wrap(SVUVM_DPI(start_seq)), "start seq on sqr",
         nb::arg("seq_name"), nb::arg("sqr_name"), nb::arg("rand_en") = 1,
         nb::arg("background") = 0);
-  m.def("stop_sequences", dpi_func_wrap(stop_sequences),
+  m.def("stop_sequences", dpi_func_wrap(SVUVM_DPI(stop_sequences)),
         "Stop all sequences currently running on the given sequencer.",
         nb::arg("sqr_name"));
 
-  m.def("is_sequencer_busy", dpi_func_wrap(is_sequencer_busy),
+  m.def("is_sequencer_busy", dpi_func_wrap(SVUVM_DPI(is_sequencer_busy)),
         "Check if a sequencer is currently running a sequence/item.",
         nb::arg("sqr_name"));
 
-  m.def("get_current_sequence_name", dpi_func_wrap(get_current_sequence_name),
+  m.def("get_current_sequence_name", dpi_func_wrap(SVUVM_DPI(get_current_sequence_name)),
         "Return the name of the sequence currently running on the sequencer.",
         nb::arg("sqr_name"));
 
   // --- uvm_barrier ---
-  m.def("barrier_set_threshold", dpi_func_wrap(barrier_set_threshold),
+  m.def("barrier_set_threshold", dpi_func_wrap(SVUVM_DPI(barrier_set_threshold)),
         "Set the waiters threshold for a named barrier.", nb::arg("name"),
         nb::arg("threshold"));
 
-  m.def("barrier_get_threshold", dpi_func_wrap(barrier_get_threshold),
+  m.def("barrier_get_threshold", dpi_func_wrap(SVUVM_DPI(barrier_get_threshold)),
         "Get the waiters threshold of a named barrier.", nb::arg("name"));
 
-  m.def("barrier_wait", dpi_func_wrap(barrier_wait),
+  m.def("barrier_wait", dpi_func_wrap(SVUVM_DPI(barrier_wait)),
         "Wait at a named barrier (blocks until threshold is reached).",
         nb::arg("name"));
 
-  m.def("barrier_reset", dpi_func_wrap(barrier_reset),
+  m.def("barrier_reset", dpi_func_wrap(SVUVM_DPI(barrier_reset)),
         "Reset a named barrier. wakeup=1 releases currently waiting callers.",
         nb::arg("name"), nb::arg("wakeup") = 0);
 
-  m.def("barrier_get_num_waiters", dpi_func_wrap(barrier_get_num_waiters),
+  m.def("barrier_get_num_waiters", dpi_func_wrap(SVUVM_DPI(barrier_get_num_waiters)),
         "Return the number of callers currently waiting at the named barrier.",
         nb::arg("name"));
 
   // --- uvm_pool ---
-  m.def("pool_exists", dpi_func_wrap(pool_exists),
+  m.def("pool_exists", dpi_func_wrap(SVUVM_DPI(pool_exists)),
         "Check if a key exists in a named pool (pool_name='event' for "
         "uvm_event_pool).",
         nb::arg("pool_name"), nb::arg("key"));
 
-  m.def("pool_num", dpi_func_wrap(pool_num),
+  m.def("pool_num", dpi_func_wrap(SVUVM_DPI(pool_num)),
         "Return the number of entries in a named pool.", nb::arg("pool_name"));
 
-  m.def("pool_keys", dpi_func_wrap(pool_keys),
+  m.def("pool_keys", dpi_func_wrap(SVUVM_DPI(pool_keys)),
         "Return a comma-separated list of keys in a named pool.",
         nb::arg("pool_name"));
 
   // --- uvm_callback query ---
-  m.def("get_callback_count", dpi_func_wrap(get_callback_count),
+  m.def("get_callback_count", dpi_func_wrap(SVUVM_DPI(get_callback_count)),
         "Return the number of callbacks registered on a component.",
         nb::arg("comp_path"), nb::arg("cb_type_name") = "");
 
-  m.def("get_callback_type_names", dpi_func_wrap(get_callback_type_names),
+  m.def("get_callback_type_names", dpi_func_wrap(SVUVM_DPI(get_callback_type_names)),
         "Return a comma-separated list of callback type names on a component.",
         nb::arg("comp_path"));
 
   // --- printer / comparer knobs ---
-  m.def("set_default_printer_knob", dpi_func_wrap(set_default_printer_knob),
+  m.def("set_default_printer_knob", dpi_func_wrap(SVUVM_DPI(set_default_printer_knob)),
         "Set an integer knob on the global default uvm_printer.",
         nb::arg("knob_name"), nb::arg("value"));
 
-  m.def("get_default_printer_knob", dpi_func_wrap(get_default_printer_knob),
+  m.def("get_default_printer_knob", dpi_func_wrap(SVUVM_DPI(get_default_printer_knob)),
         "Get an integer knob from the global default uvm_printer.",
         nb::arg("knob_name"));
 
-  m.def("set_default_comparer_knob", dpi_func_wrap(set_default_comparer_knob),
+  m.def("set_default_comparer_knob", dpi_func_wrap(SVUVM_DPI(set_default_comparer_knob)),
         "Set an integer knob on the global default uvm_comparer.",
         nb::arg("knob_name"), nb::arg("value"));
 
-  m.def("get_default_comparer_knob", dpi_func_wrap(get_default_comparer_knob),
+  m.def("get_default_comparer_knob", dpi_func_wrap(SVUVM_DPI(get_default_comparer_knob)),
         "Get an integer knob from the global default uvm_comparer.",
         nb::arg("knob_name"));
 
-  m.def("component_compare", dpi_func_wrap(component_compare),
+  m.def("component_compare", dpi_func_wrap(SVUVM_DPI(component_compare)),
         "Compare two components using the default comparer.", nb::arg("path_a"),
         nb::arg("path_b"));
-  m.def("run_test", dpi_func_wrap(run_test_wrap), "uvm run test",
+  m.def("run_test", dpi_func_wrap(SVUVM_DPI(run_test_wrap)), "uvm run test",
         nb::arg("test_name"));
-  m.def("wait_unit", dpi_func_wrap(wait_unit), "wait unit time");
-  m.def("process_pool_run", dpi_func_wrap(process_pool_run), "process pool run",
+  m.def("wait_unit", dpi_func_wrap(SVUVM_DPI(wait_unit)), "wait unit time");
+  m.def("process_pool_run", dpi_func_wrap(SVUVM_DPI(process_pool_run)), "process pool run",
         nb::arg("name"));
-  m.def("process_pool_clear", dpi_func_wrap(process_pool_clear),
+  m.def("process_pool_clear", dpi_func_wrap(SVUVM_DPI(process_pool_clear)),
         "process pool clear");
   // IEEE 1800-2023 38.4: vpiReset requires stop_value, reset_value and
   // diagnostics_value. Keep defaults so the historical reset() call stays
@@ -1689,16 +1798,17 @@ NB_MODULE(_svuvm, m) {
   m.def(
       "reset",
       [](int stop_value, int reset_value, int diagnostics_value) {
-        return vpi_control(vpiReset, stop_value, reset_value,
+        return SVUVM_VPI(vpi_control)(vpiReset, stop_value, reset_value,
                            diagnostics_value);
       },
       "Reset the simulation (stop_value, reset_value, diagnostics_value).",
       nb::arg("stop_value") = 0, nb::arg("reset_value") = 0,
       nb::arg("diagnostics_value") = 0);
   m.def(
-      "stop", []() { return vpi_control(vpiStop); }, "Suspend the simulation");
+      "stop", []() { return SVUVM_VPI(vpi_control)(vpiStop); },
+      "Suspend the simulation");
   m.def(
-      "finish", []() { return vpi_control(vpiFinish); },
+      "finish", []() { return SVUVM_VPI(vpi_control)(vpiFinish); },
       "Finished the simulation");
   m.def(
       "get_sim_time",
@@ -1773,6 +1883,13 @@ NB_MODULE(_svuvm, m) {
       "Get time precision for scope");
 }
 
+// Platform-specific export macros
+#ifdef _WIN32
+  #define SVUVM_EXPORT __declspec(dllexport)
+#else
+  #define SVUVM_EXPORT __attribute__((visibility("default")))
+#endif
+
 extern "C" {
 
 // Both Python entry points return int on the C side. For py_task this is
@@ -1781,7 +1898,7 @@ extern "C" {
 // value; we choose int so the two entry points share one ABI and the SV
 // declaration can state it explicitly. Neither entry point is ever disabled,
 // so the status is always 0 (normal completion).
-__attribute__((visibility("default"))) int
+SVUVM_EXPORT int
 py_func(const char *mod_name, const char *func_name, const char *mod_paths) {
 
   if (!Py_IsInitialized()) {
@@ -1851,7 +1968,28 @@ py_func(const char *mod_name, const char *func_name, const char *mod_paths) {
   std::string ext_suffix =
       nb::cast<std::string>(sysconfig.attr("get_config_var")("EXT_SUFFIX"));
 
-#ifdef __linux__
+#ifdef _WIN32
+  // Windows: use GetModuleFileName to find the DLL path
+  char dll_path[MAX_PATH];
+  HMODULE hModule = NULL;
+  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)&py_func, &hModule)) {
+    if (GetModuleFileNameA(hModule, dll_path, MAX_PATH)) {
+      std::string dll_path_str(dll_path);
+      size_t last_slash = dll_path_str.find_last_of("\\/");
+      if (last_slash != std::string::npos) {
+        std::string dir_path = dll_path_str.substr(0, last_slash);
+        path.attr("append")(dir_path);
+      }
+    }
+  }
+  // Add virtual environment site-packages path if available
+  if (getenv("VIRTUAL_ENV")) {
+    auto version_info = sysconfig.attr("get_config_var")("VERSION");
+    std::string site_packages_path =
+        std::string(getenv("VIRTUAL_ENV")) + "\\Lib\\site-packages";
+    path.attr("append")(site_packages_path);
+  }
+#elif defined(__linux__)
   char *dir_path;
   FILE *maps = fopen("/proc/self/maps", "r");
   if (!maps) {
@@ -1886,12 +2024,6 @@ py_func(const char *mod_name, const char *func_name, const char *mod_paths) {
               << std::endl;
   }
 #elif defined(__APPLE__)
-  //   char *dir_path;
-  //   Dl_info dl_info;
-  //   if (dladdr((void *)py_func, &dl_info)) {
-  //     dir_path = dirname(dirname(const_cast<char *>(dl_info.dli_fname)));
-  //     path.attr("append")(dir_path);
-  //   }
   // Add the virtual environment site package path
   if (getenv("VIRTUAL_ENV")) {
     auto version_info = sysconfig.attr("get_config_var")("VERSION");
@@ -1942,7 +2074,7 @@ py_func(const char *mod_name, const char *func_name, const char *mod_paths) {
 // With --timing this import task runs on a worker thread, so Python reached
 // from here may call suspendable exports. It forwards py_func's status; the
 // bridge never disables either entry point, so that is always 0.
-__attribute__((visibility("default"))) int
+SVUVM_EXPORT int
 py_task(const char *mod_name, const char *func_name, const char *mod_paths) {
   return py_func(mod_name, func_name, mod_paths);
 }

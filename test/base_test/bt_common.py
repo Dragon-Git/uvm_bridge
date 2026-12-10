@@ -55,14 +55,45 @@ def banner(title):
 
 
 def _product():
-    """Simulator product string via VPI, cached once."""
+    """Simulator product string, cached once.
+
+    Prefer VPI's ``vpi_get_vlog_info().product``.  On Windows the extension
+    module compiles ``inc/dpi_stub.c`` into itself; its ``vpi_get_vlog_info``
+    returns 0 without filling the struct, so that product is empty even though
+    the host is Verilator.  In that case fall back to the bridge's own
+    classifier (``svuvm.capabilities.name``), which also recognises Verilator
+    via ``SIMULATOR``/``VERILATOR_ROOT`` when VPI cannot report it.
+
+    A VPI product that explicitly names Verilator or xezim always wins.  This
+    matters for xezim: its classifier may say VERILATOR when VERILATOR_ROOT is
+    set in the environment (e.g. a job that also runs a Verilator leg), and
+    ``xezim_unsafe`` calls must still run there.
+    """
     global _PRODUCT
     if "_PRODUCT" not in globals():
         try:
-            _PRODUCT = str(svuvm.vpi.VpiVlogInfo().product)
+            product = str(svuvm.vpi.VpiVlogInfo().product)
         except Exception:
-            _PRODUCT = ""
+            product = ""
+        lowered = product.lower()
+        if "verilator" not in lowered and "xezim" not in lowered:
+            try:
+                name = str(svuvm.capabilities.name)
+            except Exception:
+                name = ""
+            product = name or product
+        _PRODUCT = product
     return _PRODUCT
+
+
+def _is_verilator():
+    """True when the running host is Verilator, including the Windows pyd case."""
+    return "verilator" in _product().lower()
+
+
+def _is_xezim():
+    """True when VPI reports xezim (the only reliable signal for that host)."""
+    return "xezim" in _product().lower()
 
 
 _SKIPPED = object()
@@ -89,11 +120,10 @@ def try_api_ex(label, fn, verilator_unsafe=False, xezim_unsafe=False):
     FAIL, never silently converted to a skip. Only the two declared
     simulator-unsupported cases may downgrade to a skip.
     """
-    product = _product().lower()
-    if verilator_unsafe and "verilator" in product:
+    if verilator_unsafe and _is_verilator():
         skip(label, "unimplemented VPI function aborts on Verilator")
         return _SKIPPED
-    if xezim_unsafe and "xezim" in product:
+    if xezim_unsafe and _is_xezim():
         skip(label, "VPI call unsupported by xezim (would log a [VPI] diagnostic)")
         return _SKIPPED
     try:
